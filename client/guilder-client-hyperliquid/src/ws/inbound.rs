@@ -103,6 +103,12 @@ pub(crate) struct HyperliquidWsTrade {
     pub(crate) sz: String,
     pub(crate) time: i64,
     pub(crate) tid: i64,
+    /// [buyer, seller] — the discovery/fill-state payload the
+    /// abstraction `Fill` drops; carried by `TradePrint`.
+    #[serde(default)]
+    pub(crate) users: Vec<String>,
+    #[serde(default)]
+    pub(crate) hash: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -178,6 +184,7 @@ pub(crate) enum HyperliquidWsInboundMessage {
     L2Book(HyperliquidWsBook),
     ActiveAssetCtx(HyperliquidWsAssetCtx),
     Trades(Vec<HyperliquidWsTrade>),
+    Candle(Value),
     User(HyperliquidWsUserEvent),
     OrderUpdates(Vec<HyperliquidWsOrderUpdate>),
     NonFundingLedger(HyperliquidWsLedgerUpdates),
@@ -194,6 +201,7 @@ impl TryFrom<HyperliquidWsEnvelope> for HyperliquidWsInboundMessage {
             "l2Book" => serde_json::from_value(env.data).map(Self::L2Book),
             "activeAssetCtx" => serde_json::from_value(env.data).map(Self::ActiveAssetCtx),
             "trades" => serde_json::from_value(env.data).map(Self::Trades),
+            "candle" => Ok(Self::Candle(env.data)),
             "user" | "userEvents" => serde_json::from_value(env.data).map(Self::User),
             "orderUpdates" => serde_json::from_value(env.data).map(Self::OrderUpdates),
             "userNonFundingLedgerUpdates" => {
@@ -304,6 +312,61 @@ impl HyperliquidWsInboundMessage {
         } else {
             Some(result)
         }
+    }
+
+    /// Extract trade prints with counterparties. Only the
+    /// `Trades` variant returns Some. Prints without both users or
+    /// with non-positive px/sz are dropped here (consumer counts
+    /// extraction via stream volume; validity rule unchanged from
+    /// the indexer's former hand-rolled extraction).
+    pub fn as_trade_prints(&self) -> Option<Vec<crate::extensions::TradePrint>> {
+        let HyperliquidWsInboundMessage::Trades(trades) = self else {
+            return None;
+        };
+        let result: Vec<_> = trades
+            .iter()
+            .filter_map(|t| {
+                if t.users.len() < 2 {
+                    return None;
+                }
+                let price = parse_decimal(&t.px)?;
+                let volume = parse_decimal(&t.sz)?;
+                if price <= rust_decimal::Decimal::ZERO
+                    || volume <= rust_decimal::Decimal::ZERO
+                {
+                    return None;
+                }
+                Some(crate::extensions::TradePrint {
+                    symbol: t.coin.clone(),
+                    side: if t.side == "B" {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    },
+                    price,
+                    volume,
+                    timestamp_ms: t.time,
+                    trade_id: t.tid,
+                    buyer: t.users[0].to_lowercase(),
+                    seller: t.users[1].to_lowercase(),
+                    hash: t.hash.clone(),
+                })
+            })
+            .collect();
+        if result.is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+
+    /// Extract one candle update. Only the `Candle` variant
+    /// returns Some.
+    pub fn as_candle(&self) -> Option<crate::extensions::Candle> {
+        let HyperliquidWsInboundMessage::Candle(data) = self else {
+            return None;
+        };
+        crate::extensions::map_candle(data, "", "")
     }
 
     /// Extract liquidation from a `User` event.
@@ -507,6 +570,7 @@ impl HyperliquidWsInboundMessage {
             HyperliquidWsInboundMessage::L2Book(_) => "l2Book",
             HyperliquidWsInboundMessage::ActiveAssetCtx(_) => "activeAssetCtx",
             HyperliquidWsInboundMessage::Trades(_) => "trades",
+            HyperliquidWsInboundMessage::Candle(_) => "candle",
             HyperliquidWsInboundMessage::User(_) => "user",
             HyperliquidWsInboundMessage::OrderUpdates(_) => "orderUpdates",
             HyperliquidWsInboundMessage::NonFundingLedger(_) => "userNonFundingLedgerUpdates",
@@ -522,7 +586,56 @@ impl HyperliquidWsInboundMessage {
             HyperliquidWsInboundMessage::L2Book(book) => Some(book.coin.clone()),
             HyperliquidWsInboundMessage::ActiveAssetCtx(ctx) => Some(ctx.coin.clone()),
             HyperliquidWsInboundMessage::Trades(trades) => trades.first().map(|t| t.coin.clone()),
+            HyperliquidWsInboundMessage::Candle(data) => {
+                data.get("s").and_then(|s| s.as_str()).map(str::to_string)
+            }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trade_print_fixture_users_and_hash() {
+        let env: HyperliquidWsEnvelope = serde_json::from_value(serde_json::json!({
+            "channel": "trades",
+            "data": [
+                {"coin": "BTC", "side": "B", "px": "100000.5", "sz": "0.25",
+                 "time": 1700000000123i64, "tid": 42,
+                 "users": ["0xAAA", "0xBBB"], "hash": "0xdead"},
+                {"coin": "BTC", "side": "A", "px": "1", "sz": "1",
+                 "time": 1700000000124i64, "tid": 43, "users": ["0xonly"]}
+            ]
+        }))
+        .unwrap();
+        let msg = HyperliquidWsInboundMessage::try_from(env).unwrap();
+        let prints = msg.as_trade_prints().unwrap();
+        assert_eq!(prints.len(), 1, "print without both users dropped");
+        assert_eq!(prints[0].buyer, "0xaaa");
+        assert_eq!(prints[0].seller, "0xbbb");
+        assert_eq!(prints[0].hash.as_deref(), Some("0xdead"));
+        assert_eq!(prints[0].trade_id, 42);
+        // Abstraction Fill path unchanged.
+        assert_eq!(msg.as_trades().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn candle_fixture_ws_channel() {
+        let env: HyperliquidWsEnvelope = serde_json::from_value(serde_json::json!({
+            "channel": "candle",
+            "data": {"t": 3600000i64, "T": 3659999i64, "s": "ETH", "i": "1m",
+                     "o": "3000", "c": "3010.5", "h": "3020", "l": "2990",
+                     "v": "12.5", "n": 99}
+        }))
+        .unwrap();
+        let msg = HyperliquidWsInboundMessage::try_from(env).unwrap();
+        let candle = msg.as_candle().unwrap();
+        assert_eq!(candle.symbol, "ETH");
+        assert_eq!(candle.interval, "1m");
+        assert_eq!(candle.close.to_string(), "3010.5");
+        assert_eq!(candle.trades, 99);
     }
 }

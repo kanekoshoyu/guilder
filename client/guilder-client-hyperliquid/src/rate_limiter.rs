@@ -48,6 +48,23 @@ impl std::error::Error for RateLimitError {}
 pub struct RestRateLimiter {
     entries: Mutex<VecDeque<(Instant, u32)>>,
     max_weight: u32,
+    /// Process-lifetime totals for unified usage accounting
+    /// (indexer panel/QuestDB): every successful acquire counts,
+    /// including paced extension calls. 429s are recorded by the
+    /// client when the venue actually returns one.
+    totals: std::sync::Mutex<RestUsageTotals>,
+    /// Ticket counter staggering paced waiters so a queued batch
+    /// does not wake as one thundering herd each window slide.
+    paced_ticket: std::sync::atomic::AtomicU64,
+}
+
+/// Cumulative REST usage counters (one Guilder client = one budget).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestUsageTotals {
+    pub weight: u64,
+    pub requests: u64,
+    pub http_429: u64,
+    pub paced_waits: u64,
 }
 
 impl Default for RestRateLimiter {
@@ -65,6 +82,8 @@ impl RestRateLimiter {
         RestRateLimiter {
             entries: Mutex::new(VecDeque::new()),
             max_weight,
+            totals: std::sync::Mutex::new(RestUsageTotals::default()),
+            paced_ticket: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -84,12 +103,89 @@ impl RestRateLimiter {
         let used: u32 = entries.iter().map(|(_, w)| w).sum();
         if used + weight <= self.max_weight {
             entries.push_back((now, weight));
+            drop(entries);
+            self.record_acquire(weight);
             return Ok(());
         }
 
-        let oldest = entries.front().unwrap().0;
-        let retry_after = WINDOW.saturating_sub(now.duration_since(oldest));
+        // Empty window + weight > budget: retry immediately; the
+        // paced path admits it as a single over-budget call.
+        let retry_after = entries
+            .front()
+            .map(|&(oldest, _)| WINDOW.saturating_sub(now.duration_since(oldest)))
+            .unwrap_or(Duration::ZERO);
         Err(RateLimitError { retry_after })
+    }
+
+    fn record_acquire(&self, weight: u32) {
+        if let Ok(mut t) = self.totals.lock() {
+            t.weight += u64::from(weight);
+            t.requests += 1;
+        }
+    }
+
+    pub fn record_http_429(&self) {
+        if let Ok(mut t) = self.totals.lock() {
+            t.http_429 += 1;
+        }
+    }
+
+    pub fn usage_totals(&self) -> RestUsageTotals {
+        self.totals.lock().map(|t| *t).unwrap_or_default()
+    }
+
+    /// Paced acquire (indexer extension semantics): wait until the
+    /// sliding window admits `weight` instead of failing fast.
+    /// This preserves the indexer's former HlClient pacer contract
+    /// (scheduler batches queue at the hard weight/min budget,
+    /// never burst-fail) while the budget itself now lives in the
+    /// Guilder client — one budget, one counter set. A single call
+    /// heavier than the whole budget (manual candle seed with a
+    /// small explicit budget) is admitted once the window is empty
+    /// rather than deadlocking; it still records full weight.
+    pub async fn acquire_paced(&self, weight: u32) {
+        loop {
+            match self.acquire(weight).await {
+                Ok(()) => return,
+                Err(e) => {
+                    if weight > self.max_weight {
+                        // Admit when window drained.
+                        let empty = {
+                            let mut entries = self.entries.lock().await;
+                            let now = Instant::now();
+                            while let Some(&(t, _)) = entries.front() {
+                                if now.duration_since(t) >= WINDOW {
+                                    entries.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if entries.is_empty() {
+                                entries.push_back((now, weight));
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if empty {
+                            self.record_acquire(weight);
+                            return;
+                        }
+                    }
+                    if let Ok(mut t) = self.totals.lock() {
+                        t.paced_waits += 1;
+                    }
+                    let ticket = self
+                        .paced_ticket
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let stagger = Duration::from_millis((ticket % 50) * 10);
+                    tokio::time::sleep(
+                        e.retry_after.max(Duration::from_millis(10)) + stagger,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     /// Retries on `Err`, logging each wait. Resolves once the request is accepted.
@@ -233,5 +329,33 @@ impl AddressRateLimiter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paced_acquire_waits_and_counts_usage() {
+        let limiter = RestRateLimiter::new_with_budget(4);
+        limiter.acquire_paced(4).await;
+        assert_eq!(limiter.usage_totals().weight, 4);
+        assert_eq!(limiter.usage_totals().requests, 1);
+        // Window full: fail-fast acquire errors, paced would wait.
+        assert!(limiter.acquire(2).await.is_err());
+        limiter.record_http_429();
+        assert_eq!(limiter.usage_totals().http_429, 1);
+    }
+
+    #[tokio::test]
+    async fn paced_over_budget_single_call_admitted_on_empty_window() {
+        // Manual seed: chunk weight 92 with explicit budget 50 must
+        // not deadlock (former pacer spaced it over >1 minute).
+        let limiter = RestRateLimiter::new_with_budget(50);
+        tokio::time::timeout(Duration::from_secs(2), limiter.acquire_paced(92))
+            .await
+            .expect("over-budget paced acquire must not deadlock");
+        assert_eq!(limiter.usage_totals().weight, 92);
     }
 }
