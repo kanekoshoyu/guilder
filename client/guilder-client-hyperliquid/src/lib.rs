@@ -1,7 +1,9 @@
 pub mod client;
+pub mod extensions;
 pub mod rate_limiter;
 pub(crate) mod ws;
 pub use client::*;
+pub use extensions::*;
 pub use client::HyperliquidNetwork;
 pub use ws::manager::{is_reconnect_marker, WS_RECONNECTING_MARKER};
 

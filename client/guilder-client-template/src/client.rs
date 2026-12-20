@@ -1,4 +1,7 @@
-use guilder_abstraction::{self, Result<bool, String>, Result<i64, String>, Result<Vec<String>, String>, Result<Decimal, String>, Result<AssetContext, String>, Result<Vec<AssetContext>, String>, Result<i32, String>, Result<HashMap<String, i32>, String>, Result<Vec<PredictedFunding>, String>, Result<L2Snapshot, String>, Result<OrderPlacement, String>, OrderSide, OrderType, TimeInForce, Option<Decimal>, Option<String>, Result<(), String>, Result<L2Update, String>, Result<Fill, String>, Result<Liquidation, String>, Result<Vec<Position>, String>, Result<Vec<OpenOrder>, String>, Result<Vec<AccountBalance>, String>, Result<UserRateLimit, String>, Result<UserFill, String>, Result<OrderUpdate, String>, Result<FundingPayment, String>, Result<Deposit, String>, Result<Withdrawal, String>, Result<Vec<ListingEvent>, String>, Result<Vec<SymbolStatus>, String>};
+use guilder_abstraction::{self, BoxStream, AssetContext, PredictedFunding, L2Snapshot, OrderPlacement, OrderSide, OrderType, TimeInForce, L2Update, Fill, Liquidation, Position, OpenOrder, AccountBalance, UserRateLimit, UserFill, OrderUpdate, FundingPayment, Deposit, Withdrawal, ListingEvent, SymbolStatus};
+use async_trait::async_trait;
+use rust_decimal::Decimal;
+use std::collections::HashMap;
 use futures_util::stream;
 use reqwest::Client;
 
@@ -14,7 +17,7 @@ impl ExchangeClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::TestServer for ExchangeClient {
     async fn ping(&self) -> Result<bool, String> {
         Err("not implemented".to_string())
@@ -27,7 +30,7 @@ impl guilder_abstraction::TestServer for ExchangeClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::GetMarketData for ExchangeClient {
     async fn get_symbol(&self) -> Result<Vec<String>, String> {
         Err("not implemented".to_string())
@@ -68,7 +71,7 @@ impl guilder_abstraction::GetMarketData for ExchangeClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::ManageOrder for ExchangeClient {
     async fn place_order(&self, symbol: String, side: OrderSide, price: Decimal, volume: Decimal, order_type: OrderType, time_in_force: TimeInForce, trigger_price: Option<Decimal>, reduce_only: bool, cloid: Option<String>) -> Result<OrderPlacement, String> {
         Err("not implemented".to_string())
@@ -89,7 +92,7 @@ impl guilder_abstraction::ManageOrder for ExchangeClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::SubscribeMarketData for ExchangeClient {
     fn subscribe_l2_update(&self, symbol: String) -> BoxStream<Result<L2Update, String>> {
         Box::pin(stream::empty())
@@ -112,13 +115,13 @@ impl guilder_abstraction::SubscribeMarketData for ExchangeClient {
     }
 
     async fn unsubscribe_all(&self) -> () {
-        Err("not implemented".to_string())
+        
     }
 
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::GetAccountSnapshot for ExchangeClient {
     async fn get_positions(&self) -> Result<Vec<Position>, String> {
         Err("not implemented".to_string())
@@ -139,7 +142,7 @@ impl guilder_abstraction::GetAccountSnapshot for ExchangeClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::SubscribeUserEvents for ExchangeClient {
     fn subscribe_user_fills(&self) -> BoxStream<Result<UserFill, String>> {
         Box::pin(stream::empty())
@@ -170,22 +173,22 @@ impl guilder_abstraction::SubscribeUserEvents for ExchangeClient {
     }
 
     async fn unsubscribe_user_events(&self) -> () {
-        Err("not implemented".to_string())
+        
     }
 
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::SubscribeMarketDataOps for ExchangeClient {
     async fn unsubscribe_market_data(&self, symbol: String) -> () {
-        Err("not implemented".to_string())
+        
     }
 
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::ListingEventSource for ExchangeClient {
     async fn get_listing_events(&self) -> Result<Vec<ListingEvent>, String> {
         Err("not implemented".to_string())

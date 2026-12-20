@@ -4,7 +4,7 @@ use super::{HyperliquidWsInboundMessage, HyperliquidWsOutboundMessage};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{self, Duration as TokioDuration};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use std::collections::HashMap;
 
@@ -19,8 +19,9 @@ const UNSUBSCRIBE_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) enum HyperliquidSubscription {
-    L2Book { coin: String },
+    L2Book { coin: String, n_sig_figs: Option<u8> },
     Trades { coin: String },
+    Candle { coin: String, interval: String },
     ActiveAssetCtx { coin: String },
     UserEvents { user_addr: String },
     OrderUpdates { user_addr: String },
@@ -30,8 +31,12 @@ pub(crate) enum HyperliquidSubscription {
 impl HyperliquidSubscription {
     pub(crate) fn label(&self) -> String {
         match self {
-            Self::L2Book { coin } => format!("l2Book:{coin}"),
+            Self::L2Book { coin, n_sig_figs } => match n_sig_figs {
+                Some(nsf) => format!("l2Book:{coin}:nsf{nsf}"),
+                None => format!("l2Book:{coin}"),
+            },
             Self::Trades { coin } => format!("trades:{coin}"),
+            Self::Candle { coin, interval } => format!("candle:{coin}:{interval}"),
             Self::ActiveAssetCtx { coin } => format!("activeAssetCtx:{coin}"),
             Self::UserEvents { user_addr } => format!("user:{user_addr}"),
             Self::OrderUpdates { user_addr } => format!("orderUpdates:{user_addr}"),
@@ -43,11 +48,20 @@ impl HyperliquidSubscription {
 
     pub(crate) fn subscribe_message(&self) -> HyperliquidWsOutboundMessage {
         match self {
-            Self::L2Book { coin } => {
-                HyperliquidWsOutboundMessage::SubscribeL2Book { coin: coin.clone() }
+            Self::L2Book { coin, n_sig_figs } => {
+                HyperliquidWsOutboundMessage::SubscribeL2Book {
+                    coin: coin.clone(),
+                    n_sig_figs: *n_sig_figs,
+                }
             }
             Self::Trades { coin } => {
                 HyperliquidWsOutboundMessage::SubscribeTrades { coin: coin.clone() }
+            }
+            Self::Candle { coin, interval } => {
+                HyperliquidWsOutboundMessage::SubscribeCandle {
+                    coin: coin.clone(),
+                    interval: interval.clone(),
+                }
             }
             Self::ActiveAssetCtx { coin } => {
                 HyperliquidWsOutboundMessage::SubscribeActiveAssetCtx { coin: coin.clone() }
@@ -78,8 +92,17 @@ impl HyperliquidSubscription {
 
     fn subscription_payload(&self) -> serde_json::Value {
         match self {
-            Self::L2Book { coin } => serde_json::json!({"type": "l2Book", "coin": coin}),
+            Self::L2Book { coin, n_sig_figs } => {
+                let mut sub = serde_json::json!({"type": "l2Book", "coin": coin});
+                if let Some(nsf) = n_sig_figs {
+                    sub["nSigFigs"] = serde_json::json!(nsf);
+                }
+                sub
+            }
             Self::Trades { coin } => serde_json::json!({"type": "trades", "coin": coin}),
+            Self::Candle { coin, interval } => {
+                serde_json::json!({"type": "candle", "coin": coin, "interval": interval})
+            }
             Self::ActiveAssetCtx { coin } => {
                 serde_json::json!({"type": "activeAssetCtx", "coin": coin})
             }
@@ -99,8 +122,9 @@ impl HyperliquidSubscription {
     /// recent unsubscriptions so in-flight messages are silently dropped.
     fn unsubscribe_symbol(&self) -> Option<String> {
         match self {
-            Self::L2Book { coin }
+            Self::L2Book { coin, .. }
             | Self::Trades { coin }
+            | Self::Candle { coin, .. }
             | Self::ActiveAssetCtx { coin } => Some(coin.clone()),
             Self::UserEvents { user_addr }
             | Self::OrderUpdates { user_addr }
@@ -110,9 +134,13 @@ impl HyperliquidSubscription {
 
     fn matches_message(&self, msg: &HyperliquidWsInboundMessage, manager_user: Option<&str>) -> bool {
         match (self, msg) {
-            (Self::L2Book { coin }, HyperliquidWsInboundMessage::L2Book(book)) => book.coin == *coin,
+            (Self::L2Book { coin, .. }, HyperliquidWsInboundMessage::L2Book(book)) => book.coin == *coin,
             (Self::Trades { coin }, HyperliquidWsInboundMessage::Trades(trades)) => {
                 trades.first().map(|trade| trade.coin.as_str()) == Some(coin.as_str())
+            }
+            (Self::Candle { coin, interval }, HyperliquidWsInboundMessage::Candle(data)) => {
+                data.get("s").and_then(|s| s.as_str()) == Some(coin.as_str())
+                    && data.get("i").and_then(|i| i.as_str()) == Some(interval.as_str())
             }
             (Self::ActiveAssetCtx { coin }, HyperliquidWsInboundMessage::ActiveAssetCtx(ctx)) => {
                 ctx.coin == *coin
@@ -141,9 +169,18 @@ fn subscription_from_response(
     match resp.subscription.get("type")?.as_str()? {
         "l2Book" => Some(HyperliquidSubscription::L2Book {
             coin: resp.subscription.get("coin")?.as_str()?.to_string(),
+            n_sig_figs: resp
+                .subscription
+                .get("nSigFigs")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok()),
         }),
         "trades" => Some(HyperliquidSubscription::Trades {
             coin: resp.subscription.get("coin")?.as_str()?.to_string(),
+        }),
+        "candle" => Some(HyperliquidSubscription::Candle {
+            coin: resp.subscription.get("coin")?.as_str()?.to_string(),
+            interval: resp.subscription.get("interval")?.as_str()?.to_string(),
         }),
         "activeAssetCtx" => Some(HyperliquidSubscription::ActiveAssetCtx {
             coin: resp.subscription.get("coin")?.as_str()?.to_string(),
@@ -261,7 +298,7 @@ impl HyperliquidWsManager {
         // exact subscription type (e.g. L2Book vs Trades vs ActiveAssetCtx).
         // We send Release for all known subscription variants for this coin.
         let variants = vec![
-            HyperliquidSubscription::L2Book { coin: coin.to_string() },
+            HyperliquidSubscription::L2Book { coin: coin.to_string(), n_sig_figs: None },
             HyperliquidSubscription::Trades { coin: coin.to_string() },
             HyperliquidSubscription::ActiveAssetCtx { coin: coin.to_string() },
         ];
@@ -302,6 +339,8 @@ async fn run_manager(
     // Coins recently unsubscribed — messages for these during grace period are silently dropped.
     let mut unsubscribed_coins: HashMap<String, Instant> = HashMap::new();
     let mut backoff_secs = 1_u64;
+    let mut rejections: u32 = 0;
+    let mut last_rejection: Option<Instant> = None;
 
     loop {
         // Clean up expired unsubscribe entries on each outer loop iteration.
@@ -322,7 +361,7 @@ async fn run_manager(
         }
 
         if let Err(err) = ws.connect().await {
-            warn!(error = ?err, "WS connect failed, backing off");
+            debug!(error = ?err, "WS connect failed, backing off");
             time::sleep(Duration::from_secs(backoff_secs)).await;
             backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
             continue;
@@ -330,8 +369,8 @@ async fn run_manager(
 
 
         if let Err(err) = replay_subscriptions(&mut ws, &subscriptions, &send_limiter).await {
-            warn!(error = %err, "WS replay failed, reconnecting");
-            let _ = ws.close().await;
+            debug!(error = %err, "WS replay failed, reconnecting");
+            let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
             time::sleep(Duration::from_secs(backoff_secs)).await;
             backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
             continue;
@@ -348,7 +387,7 @@ async fn run_manager(
             tokio::select! {
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
-                        let _ = ws.close().await;
+                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
                         return;
                     };
                     handle_command(
@@ -360,27 +399,27 @@ async fn run_manager(
                     )
                     .await;
                     if subscriptions.is_empty() {
-                        let _ = ws.close().await;
+                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
                         break;
                     }
                 }
                 _ = heartbeat.tick() => {
                     if let Err(err) = send_with_limit(&mut ws, HyperliquidWsOutboundMessage::Ping, &send_limiter).await {
-                        warn!(error = %err, "WS heartbeat failed, reconnecting");
+                        debug!(error = %err, "WS heartbeat failed, reconnecting");
                         fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                        let _ = ws.close().await;
+                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
                         break;
                     }
                 }
                 _ = idle_watchdog.tick() => {
                     let idle_for = last_inbound_activity.elapsed();
                     if idle_for >= MAX_IDLE_BEFORE_RECONNECT {
-                        warn!(
+                        debug!(
                             idle_for_ms = idle_for.as_millis(),
                             "WS idle watchdog triggered, reconnecting"
                         );
                         fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                        let _ = ws.close().await;
+                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
                         break;
                     }
                 }
@@ -391,18 +430,35 @@ async fn run_manager(
                         }
                         Some(Ok(msg)) => {
                             last_inbound_activity = Instant::now();
-                            dispatch_message(&mut subscriptions, &unsubscribed_coins, &msg, user_addr.as_deref())
+                            if dispatch_message(&mut subscriptions, &unsubscribed_coins, &msg, user_addr.as_deref()) {
+                                fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
+                                let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                                let delay = rejection_backoff(rejections);
+                                rejections = rejections.saturating_add(1);
+                                last_rejection = Some(Instant::now());
+                                debug!(delay_secs = delay.as_secs(), "WS subscribe rejection; waiting for venue reap before replay");
+                                time::sleep(delay).await;
+                                break;
+                            }
+                            // Reset only after sustained clean inbound:
+                            // during replay some subs succeed while
+                            // others are rejected; resetting on any Ok
+                            // would pin the reap delay at 5s forever.
+                            if last_rejection.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+                                rejections = 0;
+                                last_rejection = None;
+                            }
                         }
                         Some(Err(err)) => {
-                            warn!(error = %err, "WS recv error, reconnecting");
+                            debug!(error = %err, "WS recv error, reconnecting");
                             fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                            let _ = ws.close().await;
+                            let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
                             break;
                         }
                         None => {
-                            warn!("WS stream ended, reconnecting");
+                            debug!("WS stream ended, reconnecting");
                             fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                            let _ = ws.close().await;
+                            let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
                             break;
                         }
                     }
@@ -492,7 +548,7 @@ async fn handle_command(
                 let _ = managed.sender.send(Err(SHUTDOWN_MARKER.to_string()));
             }
             if ws.is_connected() {
-                let _ = ws.close().await;
+                let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
             }
         }
     }
@@ -523,7 +579,11 @@ fn dispatch_message(
     unsubscribed_coins: &HashMap<String, Instant>,
     msg: &HyperliquidWsInboundMessage,
     manager_user: Option<&str>,
-) {
+) -> bool {
+    if is_subscribe_rejection(msg) {
+        warn!("WS subscribe rejected by venue (channel cap); reconnecting after reap delay");
+        return true;
+    }
     match msg {
         HyperliquidWsInboundMessage::SubscriptionResponse(resp) => {
             if let Some(subscription) = subscription_from_response(resp) {
@@ -587,6 +647,7 @@ fn dispatch_message(
             }
         }
     }
+    false
 }
 
 /// Extract the coin/user symbol from a message, for unsubscribe-grace lookup.
@@ -626,8 +687,39 @@ pub(crate) fn message_label(msg: &HyperliquidWsInboundMessage) -> String {
                 .map(|sub| sub.label())
                 .unwrap_or_else(|| "<unknown>".to_string())
         ),
+        HyperliquidWsInboundMessage::Candle(data) => format!(
+            "candle:{}:{}",
+            data.get("s").and_then(|s| s.as_str()).unwrap_or("<unknown>"),
+            data.get("i").and_then(|i| i.as_str()).unwrap_or("<unknown>")
+        ),
         HyperliquidWsInboundMessage::Unknown { channel, .. } => format!("unknown:{channel}"),
     }
+}
+
+/// Venue subscribe rejection (2026-12-19 paper): after a WS reset,
+/// replayed subscriptions hit HL's 1000-channel cap while the old
+/// set is not yet reaped. Error frames carry no subscription id, so
+/// the only sound recovery is whole-connection reconnect after a
+/// reap delay. Warn-and-ignore = permanently dead coins.
+pub(crate) fn is_subscribe_rejection(msg: &HyperliquidWsInboundMessage) -> bool {
+    match msg {
+        HyperliquidWsInboundMessage::Unknown { channel, data } => {
+            channel == "error"
+                && data.to_string().contains("Cannot subscribe to more than")
+        }
+        // A single invalid/delisted coin rejection must NOT tear
+        // down the whole connection (permanent reconnect storm);
+        // dispatch already errors that one subscriber.
+        HyperliquidWsInboundMessage::SubscriptionResponse(_) => false,
+        _ => false,
+    }
+}
+
+/// Reconnect delay after subscribe rejections: give HL time to reap
+/// the old subscription set before replaying (5s,10s,20s,cap 30s).
+pub(crate) fn rejection_backoff(rejections: u32) -> Duration {
+    let shift = rejections.min(3);
+    Duration::from_secs(5u64 << shift).min(Duration::from_secs(30))
 }
 
 fn fanout_error(
@@ -715,5 +807,63 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_cap_error_is_subscribe_rejection() {
+        let msg = HyperliquidWsInboundMessage::Unknown {
+            channel: "error".to_string(),
+            data: serde_json::json!("Cannot subscribe to more than 1000 channels"),
+        };
+        assert!(is_subscribe_rejection(&msg));
+    }
+
+    #[test]
+    fn other_unknown_frames_are_not_rejections() {
+        for (channel, data) in [
+            ("error", serde_json::json!("some other venue error")),
+            ("candle", serde_json::json!("Cannot subscribe to more than 1000 channels")),
+            ("error", serde_json::json!({"code": 1})),
+        ] {
+            let msg = HyperliquidWsInboundMessage::Unknown {
+                channel: channel.to_string(),
+                data,
+            };
+            assert!(!is_subscribe_rejection(&msg), "{channel}");
+        }
+    }
+
+    #[test]
+    fn failed_subscription_response_is_not_whole_socket_rejection() {
+        let msg = HyperliquidWsInboundMessage::SubscriptionResponse(
+            HyperliquidWsSubscriptionResponse {
+                method: None,
+                subscription: serde_json::json!({"type": "activeAssetCtx", "coin": "BTC"}),
+                success: Some(false),
+            },
+        );
+        assert!(!is_subscribe_rejection(&msg), "single-coin rejection must not reconnect whole socket");
+        let ok = HyperliquidWsInboundMessage::SubscriptionResponse(
+            HyperliquidWsSubscriptionResponse {
+                method: None,
+                subscription: serde_json::json!({"type": "activeAssetCtx", "coin": "BTC"}),
+                success: Some(true),
+            },
+        );
+        assert!(!is_subscribe_rejection(&ok));
+    }
+
+    #[test]
+    fn rejection_backoff_waits_for_reap_then_caps() {
+        assert_eq!(rejection_backoff(0), Duration::from_secs(5));
+        assert_eq!(rejection_backoff(1), Duration::from_secs(10));
+        assert_eq!(rejection_backoff(2), Duration::from_secs(20));
+        assert_eq!(rejection_backoff(3), Duration::from_secs(30));
+        assert_eq!(rejection_backoff(100), Duration::from_secs(30));
     }
 }
