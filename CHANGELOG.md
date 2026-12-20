@@ -1,5 +1,8 @@
 # Changelog
 
+## guilder-abstraction 0.1.30 — 2026-12-21
+- Fold exchange + liquidation into `abstraction/trading.yaml` (only source); hand-written modules deleted, codegen regenerates everything incl. lib.rs. API names unchanged at crate root.
+
 ## guilder-abstraction 0.1.29 — 2026-12-20
 - Add hand-written `exchange` module: `Exchange` supertrait/handle, `Environment`, ledger/snapshot/error/budget/agent-approval/cloid/instrument-rules types (new `uuid` dependency)
 - Add hand-written `liquidation` module: `LiqPosition`, `Flow`, `MarkInfo`, `LiquidationMap` + source traits; compute in guilder-core

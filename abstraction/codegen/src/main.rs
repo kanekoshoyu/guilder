@@ -27,12 +27,52 @@ struct YamlConfig {
     structs: Vec<Struct>,
     #[serde(default)]
     enums: Vec<Enum>,
+    // trading.yaml is the ONLY abstraction source (2026-12-21):
+    // exchange + liquidation surface folded in declaratively, with
+    // non-modelable behaviour in `rust_impls` verbatim blocks.
+    #[serde(default)]
+    constants: Vec<Constant>,
+    #[serde(default)]
+    enums_extra: Vec<Enum>,
+    #[serde(default)]
+    structs_extra: Vec<Struct>,
+    #[serde(default)]
+    traits_extra: Vec<Trait>,
+    #[serde(default)]
+    rust_impls: Vec<RustImpl>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+struct Constant {
+    name: String,
+    description: Option<String>,
+    #[serde(rename = "type")]
+    const_type: String,
+    value: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+struct RustImpl {
+    #[allow(dead_code)]
+    name: String,
+    code: String,
+}
+
+impl YamlConfig {
+    fn merged(mut self) -> Self {
+        self.enums.extend(self.enums_extra.drain(..));
+        self.structs.extend(self.structs_extra.drain(..));
+        self.traits.extend(self.traits_extra.drain(..));
+        self
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
 struct Enum {
     name: String,
     description: Option<String>,
+    #[serde(default)]
+    derives: Vec<String>,
     values: Vec<EnumValue>,
 }
 
@@ -40,6 +80,8 @@ struct Enum {
 struct EnumValue {
     name: String,
     description: Option<String>,
+    #[serde(default)]
+    fields: Vec<StructValue>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -48,13 +90,27 @@ struct Trait {
     description: Option<String>,
     #[serde(default)]
     r#async: bool,
+    #[serde(default)]
+    supertraits: Vec<String>,
+    #[serde(default = "default_true")]
+    template: bool,
     methods: Vec<TraitMethod>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize, Debug, Clone)]
 struct TraitMethod {
     name: String,
     description: Option<String>,
+    // Per-method override; None inherits the trait flag. Sync
+    // accessors inside an async trait set `async: false`.
+    #[serde(default)]
+    r#async: Option<bool>,
+    #[serde(default)]
+    default_rust: Option<String>,
     return_type: ValueType,
     #[serde(default)]
     // default to empty vec when not provided
@@ -72,6 +128,11 @@ struct TraitMethodArgument {
 struct Struct {
     name: String,
     description: String,
+    #[serde(default)]
+    derives: Vec<String>,
+    // Tuple-struct fields (newtypes / handle); private in Rust.
+    #[serde(default)]
+    tuple: Vec<String>,
     values: Vec<StructValue>,
 }
 
@@ -80,6 +141,9 @@ struct StructValue {
     name: String,
     #[serde(rename = "type")]
     value_type: ValueType,
+    #[serde(default)]
+    #[allow(dead_code)]
+    description: Option<String>,
 }
 
 // TODO implement the serde for ValueType::List
@@ -219,7 +283,22 @@ impl ValueType {
                         value_type.to_string_async(ProgrammingLanguage::Python, is_async)
                     )
                 }
-                Self::CustomType(type_str) => type_str.clone(),
+                Self::CustomType(type_str) => match type_str.as_str() {
+                    "&str" | "&'static str" => "str".into(),
+                    "usize" => "int".into(),
+                    "[u8; 32]" | "&[u8; 32]" => "bytes".into(),
+                    other if other.starts_with("BTreeMap<") => {
+                        format!("dict[{}]", &other[9..other.len() - 1])
+                    }
+                    other if other.starts_with("Option<") => {
+                        format!("{} | None", &other[7..other.len() - 1])
+                    }
+                    other if other.starts_with("&[") => {
+                        format!("list[{}]", &other[2..other.len() - 1])
+                    }
+                    other if other.starts_with('&') => other[1..].to_string(),
+                    other => other.to_string(),
+                },
             },
         }
     }
@@ -359,9 +438,16 @@ fn codegen_str_rust(config: YamlConfig) -> String {
                 .iter()
                 .any(|m| uses_map(&m.return_type) || m.args.iter().any(|a| uses_map(&a.arg_type)))
         });
+    code.push_str("// GENERATED from abstraction/trading.yaml by abstraction/codegen.\n");
+    code.push_str("// Do not edit: trading.yaml is the only source.\n\n");
+    code.push_str("use async_trait::async_trait;\n");
     if has_map {
-        code.push_str("use async_trait::async_trait;\n");
         code.push_str("use std::collections::HashMap;\n");
+    }
+    if !config.rust_impls.is_empty() {
+        code.push_str("use std::collections::BTreeMap;\n");
+        code.push_str("use std::fmt;\n");
+        code.push_str("use std::sync::Arc;\n");
     }
     let has_stream = config.traits.iter().any(|tr| {
         tr.r#async
@@ -392,41 +478,78 @@ fn codegen_str_rust(config: YamlConfig) -> String {
     }
     code.push('\n');
 
+    // constants
+    for c in &config.constants {
+        if let Some(desc) = &c.description {
+            code.push_str(&format!("/// {}\n", desc));
+        }
+        code.push_str(&format!(
+            "pub const {}: {} = {};\n\n",
+            c.name, c.const_type, c.value
+        ));
+    }
+
     // enums
     for en in &config.enums {
         if let Some(desc) = &en.description {
             code.push_str(&format!("/// {}\n", desc));
         }
-        code.push_str("#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\n");
+        if en.derives.is_empty() {
+            code.push_str("#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\n");
+        } else {
+            code.push_str(&format!("#[derive({})]\n", en.derives.join(", ")));
+        }
         code.push_str(&format!("pub enum {} {{\n", en.name));
         for value in &en.values {
             if let Some(desc) = &value.description {
                 code.push_str(&format!("\t/// {}\n", desc));
             }
-            code.push_str(&format!("\t{},\n", value.name));
+            if value.fields.is_empty() {
+                code.push_str(&format!("\t{},\n", value.name));
+            } else {
+                code.push_str(&format!("\t{} {{\n", value.name));
+                for f in &value.fields {
+                    code.push_str(&format!(
+                        "\t\t{}: {},\n",
+                        f.name,
+                        f.value_type.to_string(ProgrammingLanguage::Rust)
+                    ));
+                }
+                code.push_str("\t},\n");
+            }
         }
         code.push_str("}\n\n");
     }
 
     // structs
-    for st in config.structs {
+    for st in &config.structs {
         code.push_str(&format!("/// {}\n", st.description));
-        code.push_str("#[derive(Debug, Clone)]\n");
+        if st.derives.is_empty() {
+            code.push_str("#[derive(Debug, Clone)]\n");
+        } else {
+            code.push_str(&format!("#[derive({})]\n", st.derives.join(", ")));
+        }
+        if !st.tuple.is_empty() {
+            code.push_str(&format!(
+                "pub struct {}({});\n\n",
+                st.name,
+                st.tuple.join(", ")
+            ));
+            continue;
+        }
         code.push_str(&format!("pub struct {} {{\n", st.name));
-
-        for value in st.values {
+        for value in &st.values {
             code.push_str(&format!(
                 "\tpub {}: {},\n",
                 value.name,
                 value.value_type.to_string(ProgrammingLanguage::Rust)
             ));
         }
-
         code.push_str("}\n\n");
     }
 
     // traits
-    for tr in config.traits {
+    for tr in &config.traits {
         if let Some(description) = &tr.description {
             code.push_str(&format!("/// {}\n", description));
         }
@@ -439,9 +562,17 @@ fn codegen_str_rust(config: YamlConfig) -> String {
             code.push_str("#[allow(async_fn_in_trait)]\n");
         }
         code.push_str("#[allow(clippy::too_many_arguments)]\n");
-        code.push_str(&format!("pub trait {} {{\n", tr.name));
+        if tr.supertraits.is_empty() {
+            code.push_str(&format!("pub trait {} {{\n", tr.name));
+        } else {
+            code.push_str(&format!(
+                "pub trait {}: {} {{\n",
+                tr.name,
+                tr.supertraits.join(" + ")
+            ));
+        }
 
-        for method in tr.methods {
+        for method in &tr.methods {
             let mut args: Vec<String> = vec!["&self".to_string()];
             args.extend(method.args.iter().map(|arg| {
                 format!(
@@ -452,52 +583,43 @@ fn codegen_str_rust(config: YamlConfig) -> String {
             }));
             let args_str = args.join(", ");
 
-            if let Some(description) = method.description {
+            if let Some(description) = &method.description {
                 code.push_str(&format!("\t/// {}\n", description));
             }
             let is_streaming = matches!(method.return_type, ValueType::Stream(_));
-            let fn_keyword = if tr.r#async && !is_streaming {
+            let method_async = method.r#async.unwrap_or(tr.r#async);
+            let fn_keyword = if method_async && !is_streaming {
                 "async fn"
             } else {
                 "fn"
             };
-            code.push_str(&format!(
-                "\t{} {}({}) -> {};\n",
-                fn_keyword,
-                method.name,
-                args_str,
-                method.return_type.to_string_async(language, tr.r#async)
-            ));
+            match &method.default_rust {
+                Some(body) => code.push_str(&format!(
+                    "\t{} {}({}) -> {} {{ {} }}\n",
+                    fn_keyword,
+                    method.name,
+                    args_str,
+                    method.return_type.to_string_async(language, tr.r#async),
+                    body
+                )),
+                None => code.push_str(&format!(
+                    "\t{} {}({}) -> {};\n",
+                    fn_keyword,
+                    method.name,
+                    args_str,
+                    method.return_type.to_string_async(language, tr.r#async)
+                )),
+            }
         }
 
         code.push_str("}\n\n");
     }
 
-    // HAND-KEPT: EcdsaSignature + ExternalSigner are not yaml-modelable
-    // (methods on a trait struct) — regenerated output must carry them or
-    // the HL client's ExternalSigner impl breaks (restored per 8690389).
-    code.push_str(
-        "/// ECDSA recoverable signature (secp256k1), returned by external signers.\n\n\
-/// Contains the 64-byte compact signature (r || s) and a recovery ID (0 or 1)\n\
-/// used to derive the signer's public key from the signature.\n\
-#[derive(Debug, Clone)]\n\
-pub struct EcdsaSignature {\n\
-    /// r component, big-endian 32 bytes\n\
-    pub r: [u8; 32],\n\
-    /// s component, big-endian 32 bytes\n\
-    pub s: [u8; 32],\n\
-    /// recovery id (0 or 1)\n\
-    pub v: u8,\n\
-}\n\n\
-/// External signer trait for hardware-backed or custom signing backends.\n\
-#[async_trait]\n\
-pub trait ExternalSigner: Send + Sync {\n\
-    /// Sign a 32-byte pre-computed hash (e.g., EIP-712 digest for EVM chains).\n\
-    async fn sign_prehash(&self, digest: &[u8; 32]) -> Result<EcdsaSignature, String>;\n\n\
-    /// Get the signer's wallet/chain address (used for authentication).\n\
-    fn signer_address(&self) -> String;\n\
-}\n\n",
-    );
+    // Behaviour blocks from trading.yaml `rust_impls`, verbatim.
+    for block in &config.rust_impls {
+        code.push_str(&block.code);
+        code.push_str("\n\n");
+    }
 
     code
 }
@@ -517,6 +639,12 @@ fn codegen_str_python(config: YamlConfig) -> String {
         code.push_str("from typing import Iterator\n");
     }
     code.push('\n');
+    for c in &config.constants {
+        code.push_str(&format!("{} = {}\n", c.name, c.value));
+    }
+    if !config.constants.is_empty() {
+        code.push('\n');
+    }
 
     // enums
     for en in &config.enums {
@@ -531,13 +659,17 @@ fn codegen_str_python(config: YamlConfig) -> String {
     }
 
     // structs
-    for st in config.structs {
+    for st in &config.structs {
         code.push_str(&format!("class {}:\n", st.name));
         code.push_str(&format!("\t\"\"\"{}\"\"\"\n", st.description));
+        if !st.tuple.is_empty() {
+            code.push_str("\tdef __init__(self, value):\n\t\tself.value = value\n\n");
+            continue;
+        }
         code.push_str("\tdef __init__(self");
         let mut field_definitions = String::new();
         let mut init_body = String::new();
-        for field in st.values {
+        for field in &st.values {
             field_definitions.push_str(&format!(
                 ", {}: {}",
                 field.name,
@@ -552,12 +684,22 @@ fn codegen_str_python(config: YamlConfig) -> String {
     }
 
     // traits
-    for tr in config.traits {
-        code.push_str(&format!("class {}(ABC):\n", tr.name));
+    for tr in &config.traits {
+        let bases: Vec<&str> = tr
+            .supertraits
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| *s != "Send" && *s != "Sync")
+            .collect();
+        if bases.is_empty() {
+            code.push_str(&format!("class {}(ABC):\n", tr.name));
+        } else {
+            code.push_str(&format!("class {}({}):\n", tr.name, bases.join(", ")));
+        }
         if let Some(description) = &tr.description {
             code.push_str(&format!("\t\"\"\"{}\"\"\"\n", description));
         }
-        for method in tr.methods {
+        for method in &tr.methods {
             let mut args: Vec<String> = vec!["self".to_string()];
             args.extend(method.args.iter().map(|arg| {
                 format!(
@@ -569,7 +711,11 @@ fn codegen_str_python(config: YamlConfig) -> String {
             let args_str = args.join(", ");
 
             code.push_str("\t@abstractmethod\n");
-            let def_keyword = if tr.r#async { "async def" } else { "def" };
+            let def_keyword = if method.r#async.unwrap_or(tr.r#async) {
+                "async def"
+            } else {
+                "def"
+            };
             code.push_str(&format!(
                 "\t{} {}({}) -> {}:\n",
                 def_keyword,
@@ -577,7 +723,7 @@ fn codegen_str_python(config: YamlConfig) -> String {
                 args_str,
                 method.return_type.to_string_async(language, tr.r#async)
             ));
-            if let Some(description) = method.description {
+            if let Some(description) = &method.description {
                 code.push_str(&format!("\t\t\"\"\"{}\"\"\"\n", description));
             }
             code.push_str("\t\tpass\n\n");
@@ -616,7 +762,7 @@ fn codegen_client_rust(struct_name: &str, config: &YamlConfig) -> String {
 
     // collect custom types used across all traits
     let mut custom_types: Vec<String> = Vec::new();
-    for tr in &config.traits {
+    for tr in config.traits.iter().filter(|t| t.template) {
         for method in &tr.methods {
             collect_custom_types(&method.return_type, &mut custom_types);
             for arg in &method.args {
@@ -659,7 +805,7 @@ fn codegen_client_rust(struct_name: &str, config: &YamlConfig) -> String {
     ));
 
     // trait impl stubs
-    for tr in &config.traits {
+    for tr in config.traits.iter().filter(|t| t.template) {
         let allow = if tr.r#async {
             "#[allow(unused_variables)]\n#[allow(async_fn_in_trait)]\n"
         } else {
@@ -753,6 +899,7 @@ fn codegen(
     language: ProgrammingLanguage,
     output_path: impl AsRef<std::path::Path>,
 ) -> Result<(), std::io::Error> {
+    let base = output_path.as_ref().to_path_buf();
     let codegen_str = match language {
         ProgrammingLanguage::Rust => codegen_str_rust(config),
         ProgrammingLanguage::Python => codegen_str_python(config),
@@ -772,6 +919,19 @@ fn codegen(
         ),
     };
 
+    if language.alias() == "rust" {
+        let lib_path = format!("{}/rust/src/lib.rs", base.display());
+        let lib = "//! GENERATED from abstraction/trading.yaml by abstraction/codegen.
+//! Do not edit: trading.yaml is the only source; there are no
+//! hand-written modules beside the generated file.
+
+pub mod guilder_abstraction;
+pub use guilder_abstraction::*;
+";
+        if let Err(e) = std::fs::write(&lib_path, lib) {
+            println!("error writing {lib_path}: {e}");
+        }
+    }
     let output_path = std::path::Path::new(&output_path);
     if let Some(parent) = output_path.parent() {
         if !parent.exists() {
@@ -785,7 +945,7 @@ fn codegen(
 }
 
 fn main() {
-    let config = parse_yaml("../trading.yaml");
+    let config = parse_yaml("../trading.yaml").merged();
     let output_path = "../target";
     let languages = [ProgrammingLanguage::Rust, ProgrammingLanguage::Python];
     // let languages = [ProgrammingLanguage::Python];

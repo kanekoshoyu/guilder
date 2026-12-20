@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "guilder-abstraction"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "async-trait",
  "futures-core",

@@ -20,7 +20,8 @@ Unopinionated multi-language cross-exchange crypto trading library in Rust.
 
 ## trading.yaml Structure
 
-- **traits**: `TestServer`, `GetMarketData`, `ManageOrder`
+- **traits**: `TestServer`, `GetMarketData`, `ManageOrder`, `Exchange` (supertrait), `LiquidationMapSource`/`LiquidationPositionSource`, `ExternalSigner`
+- **exchange/liquidation types**: declarative yaml entries; behaviour in yaml `rust_impls` — NO hand-written Rust modules beside the generated file (2026-12-21)
 - **enums**: `Status` (Success, InProgress, Completed, Failed)
 - **structs**: `Orderbook` (asks/bids as `HashMap<f64, f64>`)
 
