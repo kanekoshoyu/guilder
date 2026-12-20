@@ -1,5 +1,18 @@
 # Changelog
 
+## guilder-abstraction 0.1.29 — 2026-12-20
+- Add hand-written `exchange` module: `Exchange` supertrait/handle, `Environment`, ledger/snapshot/error/budget/agent-approval/cloid/instrument-rules types (new `uuid` dependency)
+- Add hand-written `liquidation` module: `LiqPosition`, `Flow`, `MarkInfo`, `LiquidationMap` + source traits; compute in guilder-core
+- Generated traits unchanged from 0.1.28; codegen must not overwrite the hand-written modules
+
+## guilder-core 0.8.3 — 2026-12-20
+- Land L2 aggregation source upstream (0.8.2 on crates.io was published from a side branch) (`Cumulative`, `cumulative_*`, `vwap_for_volume`, `coverage_bp`), generic over `PriceLevelStorage`, Decimal-exact; negative bp rejected, empty-book contract defined
+- Add `LiquidationMapCompute` (Decimal-exact liquidation map compute, parity-tested)
+- Bump `guilder-abstraction` to 0.1.29
+
+## guilder-client-hyperliquid 0.7.10 — 2026-12-20
+- Bump `guilder-abstraction` dependency to 0.1.29 (no API change)
+
 ## guilder-abstraction 0.1.23 — 2026-04-24
 - **Breaking**: replace `Balance` with `AccountBalance` struct, adding margin health fields (`safe`, `usable`, `margin_used`, `maintenance`)
 - **Breaking**: consolidate `get_collateral`, `get_spot_balance`, `get_collateral_balance` into single `get_balance` returning `Vec<AccountBalance>`

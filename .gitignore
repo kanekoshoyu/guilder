@@ -1,3 +1,8 @@
 **/target/
+!abstraction/target/
+!abstraction/target/rust/
+!abstraction/target/rust/src/
+!abstraction/target/rust/src/*.rs
+!abstraction/target/rust/CHANGELOG.md
 !**/target/python/
 .DS_Store

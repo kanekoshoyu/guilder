@@ -1,6 +1,6 @@
 [package]
 name = "guilder-abstraction"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2021"
 description = "multi-exchange crypto trading trait"
 authors = ["Sho Kaneko <kanekoshoyu@gmail.com>"]
@@ -12,3 +12,7 @@ async-trait = "0.1"
 futures-core = { workspace = true }
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+rust_decimal_macros = "1"
