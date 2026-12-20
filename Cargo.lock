@@ -625,12 +625,14 @@ dependencies = [
 
 [[package]]
 name = "guilder-abstraction"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "async-trait",
  "futures-core",
  "rust_decimal",
+ "rust_decimal_macros",
  "serde",
+ "uuid",
 ]
 
 [[package]]
@@ -654,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "guilder-client-hyperliquid"
-version = "0.7.8"
+version = "0.7.10"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -677,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "guilder-core"
-version = "0.8.1"
+version = "0.8.3"
 dependencies = [
  "arc-swap",
  "chrono",

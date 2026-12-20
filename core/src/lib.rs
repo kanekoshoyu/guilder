@@ -11,8 +11,17 @@ pub mod account;
 
 #[cfg(feature = "engine")]
 pub use orderbook::{
-    BookUpdate, BoundedVec, CurrencyPair, EngineError, Orderbook, OrderbookEngine,
+    BookUpdate, BoundedVec, CurrencyPair, Cumulative, EngineError, Orderbook, OrderbookEngine,
     ReconciliationHealthView, SortedVec,
+};
+
+#[cfg(feature = "engine")]
+pub mod liquidation;
+
+#[cfg(feature = "engine")]
+pub use liquidation::{
+    cum_depth_at, depth_curve, CurveRow as LiquidationCurveRow, Flow, LiqPosition,
+    LiquidationMap, LiquidationMapCompute, MarkInfo, PositionSide,
 };
 
 pub use status::{EngineStatus, StatusHandle};

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.3 — 2026-12-20
+
+- Land `orderbook::aggregation` source upstream (published to
+  crates.io as 0.8.2 from a side branch; this release is the
+  first from main): `Cumulative`, `cumulative_to` /
+  `cumulative_levels` / `cumulative_within_bp` /
+  `cumulative_curve_map`, `vwap_for_volume`, `coverage_bp` —
+  generic over `PriceLevelStorage`, Decimal-exact. Contract:
+  negative bp rejected; empty book = `Some(Cumulative::default())`,
+  `None` = invalid input / overflow; VWAP iterates without
+  collecting the book.
+- Add `liquidation` module: `LiquidationMapCompute` extension
+  trait over the abstraction `LiquidationMap` types (cum unlock,
+  coverage, concentration, depth curve / G via `cumulative_*`),
+  Decimal-exact, parity-tested against the reference f64 map
+  (2,400 positions, 0 bucket mismatches).
+- Bump `guilder-abstraction` dependency to 0.1.29.
+
 ## 0.8.0 — 2026-04-24
 
 - **Breaking**: adapt to `AccountBalance` replacing `Balance` in abstraction layer
