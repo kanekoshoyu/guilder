@@ -11,7 +11,7 @@ pub mod account;
 
 #[cfg(feature = "engine")]
 pub use orderbook::{
-    BookUpdate, BoundedVec, CurrencyPair, EngineError, Orderbook, OrderbookEngine,
+    BookUpdate, BoundedVec, CurrencyPair, Cumulative, EngineError, Orderbook, OrderbookEngine,
     ReconciliationHealthView, SortedVec,
 };
 

@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "guilder-client-hyperliquid"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "guilder-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "arc-swap",
  "chrono",

@@ -1,5 +1,9 @@
 # Changelog
 
+## guilder-core 0.8.2 — 2026-12-20
+- Add `orderbook::aggregation`: `Cumulative`, `cumulative_to` / `cumulative_levels` / `cumulative_within_bp` / `total`, `vwap_for_volume`, `coverage_bp` (exact `Decimal`, generic over `PriceLevelStorage`, BTreeMap fast paths)
+- Contract: empty side / empty range returns `Some(Cumulative::default())`; `None` = invalid input (`bp < 0`, VWAP `target <= 0`, non-positive touch, overflow); VWAP on empty side is `None`; bounds inclusive
+
 ## guilder-abstraction 0.1.23 — 2026-04-24
 - **Breaking**: replace `Balance` with `AccountBalance` struct, adding margin health fields (`safe`, `usable`, `margin_used`, `maintenance`)
 - **Breaking**: consolidate `get_collateral`, `get_spot_balance`, `get_collateral_balance` into single `get_balance` returning `Vec<AccountBalance>`

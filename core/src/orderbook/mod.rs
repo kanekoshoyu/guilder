@@ -1,3 +1,4 @@
+pub mod aggregation;
 mod convert;
 mod currency_pair;
 mod engine;
@@ -6,6 +7,7 @@ mod storage;
 mod sync;
 mod types;
 
+pub use aggregation::Cumulative;
 pub use currency_pair::CurrencyPair;
 pub use engine::{OrderbookEngine, ReconciliationHealth, ReconciliationHealthView};
 pub use error::EngineError;
