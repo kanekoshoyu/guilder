@@ -650,6 +650,43 @@ structs:
 # single generated file. Python generation covers the declarative
 # surface only. *_extra lists are merged into enums/structs/traits.
 
+# Public module paths (uniformity, restored 2026-12-21): codegen
+# emits these as inline re-export modules in the generated lib.rs,
+# so `guilder_abstraction::exchange::Exchange` and
+# `guilder_abstraction::liquidation::LiquidationMap` resolve exactly
+# as in 0.1.29, while every item stays defined once in the single
+# generated file and also re-exported at the crate root. No
+# hand-written module files. Item lists are the 0.1.29 module
+# contents verbatim; codegen fails loud on an undeclared item.
+# Rust-only: the Python target is a single flat module.
+modules:
+  - name: exchange
+    description: "Typed exchange surface (supertrait, handle, snapshot/ledger/error/budget/agent-approval/cloid/instrument-rules)."
+    items:
+      - PERP_LEDGER_TOKEN
+      - Environment
+      - LedgerKind
+      - LedgerBalance
+      - is_perp_ledger_row
+      - AccountSnapshot
+      - ExchangeError
+      - BudgetSnapshot
+      - AgentApproval
+      - ClientOrderId
+      - InstrumentRules
+      - Exchange
+      - ExchangeHandle
+  - name: liquidation
+    description: "Liquidation map data types + source traits (compute in core)."
+    items:
+      - PositionSide
+      - Flow
+      - LiqPosition
+      - MarkInfo
+      - LiquidationMap
+      - LiquidationMapSource
+      - LiquidationPositionSource
+
 constants:
   - name: PERP_LEDGER_TOKEN
     description: sentinel AccountBalance token encoding the futures (perp) ledger row; abstraction-owned, consumers never compare directly
@@ -1379,5 +1416,38 @@ rust_impls:
               };
               assert!(!no_expiry.is_expired(u64::MAX));
               assert_eq!(no_expiry.days_left(0), None);
+          }
+      }
+  - name: module_path_tests
+    code: |-
+      #[cfg(test)]
+      mod module_path_tests {
+          // 0.1.29 module paths must resolve identically (uniformity):
+          // every exchange/liquidation item via its module AND root.
+          #[test]
+          fn exchange_and_liquidation_module_paths_resolve() {
+              use crate::exchange::{
+                  is_perp_ledger_row as _f, AccountSnapshot as _A, AgentApproval as _AA,
+                  BudgetSnapshot as _B, ClientOrderId as _C, Environment as _E,
+                  Exchange as _X, ExchangeError as _XE, ExchangeHandle as _XH,
+                  InstrumentRules as _I, LedgerBalance as _L, LedgerKind as _LK,
+                  PERP_LEDGER_TOKEN as _T,
+              };
+              use crate::liquidation::{
+                  Flow as _Fl, LiqPosition as _LP, LiquidationMap as _LM,
+                  LiquidationMapSource as _LMS, LiquidationPositionSource as _LPS,
+                  MarkInfo as _M, PositionSide as _PS,
+              };
+              // Same items at crate root, same types (identity, not copies).
+              fn same<T>(_: &T, _: &T) {}
+              same(
+                  &crate::exchange::Environment::Mainnet,
+                  &crate::Environment::Mainnet,
+              );
+              same(
+                  &crate::liquidation::Flow::Up,
+                  &crate::Flow::Up,
+              );
+              assert_eq!(crate::exchange::PERP_LEDGER_TOKEN, crate::PERP_LEDGER_TOKEN);
           }
       }

@@ -1,6 +1,9 @@
 # Changelog
 
-## guilder-abstraction 0.1.30 — 2026-12-21
+## guilder-abstraction 0.1.31 — 2026-12-21
+- Restore `exchange::`/`liquidation::` module paths via yaml `modules:` + generated lib.rs re-exports; interface identical to 0.1.29 at root and module paths, no hand-written modules. 0.1.30 superseded unpublished.
+
+## guilder-abstraction 0.1.30 — 2026-12-21 (superseded, unpublished)
 - Fold exchange + liquidation into `abstraction/trading.yaml` (only source); hand-written modules deleted, codegen regenerates everything incl. lib.rs. API names unchanged at crate root.
 
 ## guilder-abstraction 0.1.29 — 2026-12-20

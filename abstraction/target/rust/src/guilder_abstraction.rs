@@ -1144,3 +1144,35 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod module_path_tests {
+    // 0.1.29 module paths must resolve identically (uniformity):
+    // every exchange/liquidation item via its module AND root.
+    #[test]
+    fn exchange_and_liquidation_module_paths_resolve() {
+        use crate::exchange::{
+            is_perp_ledger_row as _f, AccountSnapshot as _A, AgentApproval as _AA,
+            BudgetSnapshot as _B, ClientOrderId as _C, Environment as _E,
+            Exchange as _X, ExchangeError as _XE, ExchangeHandle as _XH,
+            InstrumentRules as _I, LedgerBalance as _L, LedgerKind as _LK,
+            PERP_LEDGER_TOKEN as _T,
+        };
+        use crate::liquidation::{
+            Flow as _Fl, LiqPosition as _LP, LiquidationMap as _LM,
+            LiquidationMapSource as _LMS, LiquidationPositionSource as _LPS,
+            MarkInfo as _M, PositionSide as _PS,
+        };
+        // Same items at crate root, same types (identity, not copies).
+        fn same<T>(_: &T, _: &T) {}
+        same(
+            &crate::exchange::Environment::Mainnet,
+            &crate::Environment::Mainnet,
+        );
+        same(
+            &crate::liquidation::Flow::Up,
+            &crate::Flow::Up,
+        );
+        assert_eq!(crate::exchange::PERP_LEDGER_TOKEN, crate::PERP_LEDGER_TOKEN);
+    }
+}
+

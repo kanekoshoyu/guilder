@@ -40,6 +40,18 @@ struct YamlConfig {
     traits_extra: Vec<Trait>,
     #[serde(default)]
     rust_impls: Vec<RustImpl>,
+    // Public module paths re-exported in the generated lib.rs
+    // (exchange::/liquidation::, as in 0.1.29). Items are defined
+    // once in the single generated file; modules only re-export.
+    #[serde(default)]
+    modules: Vec<Module>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+struct Module {
+    name: String,
+    description: Option<String>,
+    items: Vec<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -894,12 +906,75 @@ fn codegen_template(config: &YamlConfig, output_base: &str) {
     }
 }
 
+/// Generated lib.rs: flat re-export at crate root plus one inline
+/// re-export module per yaml `modules:` entry, so module paths
+/// (`exchange::Exchange`, `liquidation::LiquidationMap`) resolve
+/// exactly as they did when those were hand-written files, with no
+/// hand-written module beside the generated file. Fails loud if a
+/// module lists an item the yaml does not declare.
+fn codegen_lib_rust(config: &YamlConfig) -> String {
+    let mut declared: Vec<&str> = Vec::new();
+    declared.extend(config.traits.iter().map(|t| t.name.as_str()));
+    declared.extend(config.structs.iter().map(|s| s.name.as_str()));
+    declared.extend(config.enums.iter().map(|e| e.name.as_str()));
+    declared.extend(config.constants.iter().map(|c| c.name.as_str()));
+    // Free functions/constants defined in rust_impls verbatim blocks.
+    let impl_code: String = config
+        .rust_impls
+        .iter()
+        .map(|r| r.code.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut lib = String::from(
+        "//! GENERATED from abstraction/trading.yaml by abstraction/codegen.\n\
+         //! Do not edit: trading.yaml is the only source; there are no\n\
+         //! hand-written modules beside the generated file. The\n\
+         //! `exchange`/`liquidation` modules below are generated\n\
+         //! re-exports of the single generated file, restoring the\n\
+         //! 0.1.29 module paths with no hand-written code.\n\
+         \n\
+         pub mod guilder_abstraction;\n\
+         pub use guilder_abstraction::*;\n",
+    );
+    for module in &config.modules {
+        let mut seen: Vec<&str> = Vec::new();
+        for item in &module.items {
+            assert!(
+                !seen.contains(&item.as_str()),
+                "trading.yaml modules: duplicate item {item} in module {}",
+                module.name
+            );
+            seen.push(item.as_str());
+            let in_impls = impl_code.contains(&format!("pub fn {item}("))
+                || impl_code.contains(&format!("pub const {item}"));
+            assert!(
+                declared.contains(&item.as_str()) || in_impls,
+                "trading.yaml modules: item {item} in module {} is not declared in trading.yaml",
+                module.name
+            );
+        }
+        lib.push('\n');
+        if let Some(description) = &module.description {
+            lib.push_str(&format!("/// {description}\n"));
+        }
+        lib.push_str(&format!("pub mod {} {{\n", module.name));
+        lib.push_str("    pub use crate::guilder_abstraction::{\n");
+        for item in &module.items {
+            lib.push_str(&format!("        {item},\n"));
+        }
+        lib.push_str("    };\n}\n");
+    }
+    lib
+}
+
 fn codegen(
     config: YamlConfig,
     language: ProgrammingLanguage,
     output_path: impl AsRef<std::path::Path>,
 ) -> Result<(), std::io::Error> {
     let base = output_path.as_ref().to_path_buf();
+    let lib_rs = codegen_lib_rust(&config);
     let codegen_str = match language {
         ProgrammingLanguage::Rust => codegen_str_rust(config),
         ProgrammingLanguage::Python => codegen_str_python(config),
@@ -921,14 +996,7 @@ fn codegen(
 
     if language.alias() == "rust" {
         let lib_path = format!("{}/rust/src/lib.rs", base.display());
-        let lib = "//! GENERATED from abstraction/trading.yaml by abstraction/codegen.
-//! Do not edit: trading.yaml is the only source; there are no
-//! hand-written modules beside the generated file.
-
-pub mod guilder_abstraction;
-pub use guilder_abstraction::*;
-";
-        if let Err(e) = std::fs::write(&lib_path, lib) {
+        if let Err(e) = std::fs::write(&lib_path, lib_rs) {
             println!("error writing {lib_path}: {e}");
         }
     }
