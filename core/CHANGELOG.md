@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.4 — 2026-12-21
+
+- Bump `guilder-abstraction` minimum to 0.1.30 (root-only uniformity,
+  liquidation-map types at crate root).
+
 ## 0.8.3 — 2026-12-20
 
 - Land `orderbook::aggregation` source upstream (published to

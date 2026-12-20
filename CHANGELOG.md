@@ -1,5 +1,8 @@
 # Changelog
 
+## guilder-core 0.8.4 — 2026-12-21
+- Bump `guilder-abstraction` minimum to 0.1.30 (root-only uniformity, liquidation-map types at crate root)
+
 ## guilder-client-hyperliquid 0.7.11 — 2026-12-21
 - Port albatross vendored-fork extensions upstream: `extensions` module (`Candle`/`TradePrint`/`AccountState`/discovery, paced REST + usage totals), `UniverseEntry`/`get_universe_and_contexts`, `subscribe_l2_snapshot_nsf` (nSigFigs in subscription identity), WS candle/trades, log demotions, perp `withdrawable`/`hold`/maintenance fix
 - Bump `guilder-abstraction` dependency to 0.1.30 (root-only); publish abstraction 0.1.30 first, then this crate
