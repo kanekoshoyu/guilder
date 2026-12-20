@@ -649,6 +649,14 @@ structs:
 # lives in `rust_impls` verbatim and codegen emits it into the
 # single generated file. Python generation covers the declarative
 # surface only. *_extra lists are merged into enums/structs/traits.
+#
+# ROOT-ONLY UNIFORMITY (Kimura, 2026-12-21): every public item —
+# market data, exchange surface, liquidation map, signer — lives
+# flat at the crate root (`guilder_abstraction::Exchange`,
+# `guilder_abstraction::LiquidationMap`). There are deliberately NO
+# submodules (`exchange::`, `liquidation::` paths from 0.1.29 are
+# gone and must not be restored): one flat namespace, one generated
+# file, one source. Grouping is by yaml section, not by module.
 
 constants:
   - name: PERP_LEDGER_TOKEN

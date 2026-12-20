@@ -22,6 +22,7 @@ Unopinionated multi-language cross-exchange crypto trading library in Rust.
 
 - **traits**: `TestServer`, `GetMarketData`, `ManageOrder`, `Exchange` (supertrait), `LiquidationMapSource`/`LiquidationPositionSource`, `ExternalSigner`
 - **exchange/liquidation types**: declarative yaml entries; behaviour in yaml `rust_impls` — NO hand-written Rust modules beside the generated file (2026-12-21)
+- **Root-only uniformity** (Kimura 2026-12-21): ALL abstraction items flat at crate root, NO submodules. The 0.1.29 `exchange::`/`liquidation::` paths are deliberately gone — do not restore them; grouping is by yaml section only
 - **enums**: `Status` (Success, InProgress, Completed, Failed)
 - **structs**: `Orderbook` (asks/bids as `HashMap<f64, f64>`)
 

@@ -21,11 +21,48 @@ Every crypto exchange has a different API, but they all do the same things: get 
 
 ## Architecture
 
+Layers, top to bottom. Each layer only depends on the one above it;
+venue specifics never leak upward.
+
 ```
-trading.yaml → guilder-abstraction → guilder-core → your strategy
-                                   ↗
-              guilder-client-* ────
+abstraction/trading.yaml          ONLY source of the abstraction
+        │  codegen (no hand-written modules, root-only flat API)
+        ▼
+guilder-abstraction               traits + types, ALL at crate root:
+                                  market data, Exchange, LiquidationMap,
+                                  ExternalSigner — no submodules
+        │
+        ├──────────────► guilder-core        compute: order-book
+        │                                    aggregation, liquidation-map
+        │                                    compute (no Arrow, no venue code)
+        │
+        └──────────────► guilder-client-*    exchange implementations:
+                                             implement the abstraction +
+                                             config only, nothing extra
+
+Downstream (e.g. Albatross), built on the layers above:
+
+  exchange impl ─► indexer adapter ─► guilder-flight ─► trader / strategy
+                   (raw venue data     (Arrow columnar    (intents out via
+                    converted once      transport only)    Exchange trait;
+                    into Guilder                           signal logic —
+                    types/books)                           G/flatten — sits
+                                                           above Guilder)
 ```
+
+Rules that keep it uniform:
+
+- **Root-only**: every abstraction item is `guilder_abstraction::Item`.
+  No `exchange::` / `liquidation::` submodules (removed in 0.1.30,
+  deliberately not restored).
+- **One source**: `trading.yaml` generates the whole abstraction,
+  lib.rs included. Hand-writing a module beside the generated file
+  is banned; behaviour that cannot be modelled declaratively lives
+  in yaml `rust_impls`.
+- **Exchange = implementation + config only.** New functionality
+  goes into abstraction/core first; a client only implements it.
+- **Arrow is transport only** (flight layer), never inside
+  abstraction or core.
 
 See [DESIGN.md](DESIGN.md) for detailed design documentation.
 
