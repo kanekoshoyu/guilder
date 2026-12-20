@@ -90,14 +90,14 @@ async fn parse_response<T: for<'de> serde::Deserialize<'de>>(
 }
 
 pub struct HyperliquidClient {
-    client: Client,
-    network: HyperliquidNetwork,
+    pub(crate) client: Client,
+    pub(crate) network: HyperliquidNetwork,
     user_address: Option<String>,
     private_key: Option<String>,
     external_signer: Option<Arc<dyn ExternalSigner>>,
-    rest_limiter: Arc<RestRateLimiter>,
+    pub(crate) rest_limiter: Arc<RestRateLimiter>,
     address_limiter: Arc<AddressRateLimiter>,
-    market_ws_manager: HyperliquidWsManager,
+    pub(crate) market_ws_manager: HyperliquidWsManager,
     user_ws_managers: Arc<RwLock<HashMap<String, HyperliquidWsManager>>>,
     ws_send_limiter: WsSendRateLimiter,
     /// Monotonic nonce source (2026-09-28 z4dbg incident): the last nonce this
@@ -300,6 +300,41 @@ impl HyperliquidClient {
             .await
             .map_err(|e| e.to_string())
     }
+    /// Paced info POST for indexer extension calls: queues at the
+    /// client's hard weight/min budget (`acquire_paced`) instead of
+    /// failing fast, preserving scheduler/coverage semantics with
+    /// budget+usage unified in this client. HTTP status is checked
+    /// explicitly; 429 is recorded in the usage totals and returned
+    /// as `http_429 ...` so callers can count it by category.
+    pub(crate) async fn info_post_paced(
+        &self,
+        body: Value,
+        weight: u32,
+        call: &str,
+    ) -> Result<Value, String> {
+        self.rest_limiter.acquire_paced(weight).await;
+        let resp = self
+            .client
+            .post(self.network.info_url())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("{call}: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            self.rest_limiter.record_http_429();
+            return Err(format!("http_429 {call}"));
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("{call} json (HTTP {status}): {e}"))?;
+        if !status.is_success() {
+            return Err(format!("{call} HTTP {status}: {v}"));
+        }
+        Ok(v)
+    }
+
     fn require_user_address(&self) -> Result<String, String> {
         self.user_address
             .clone()
@@ -432,6 +467,24 @@ struct AssetInfo {
     sz_decimals: i32,
     #[serde(rename = "isDelisted", default)]
     is_delisted: bool,
+    #[serde(rename = "maxLeverage", default)]
+    max_leverage: i32,
+    #[serde(rename = "onlyIsolated", default)]
+    only_isolated: bool,
+}
+
+/// One venue universe entry (extension for the single-source
+/// indexer): everything order placement needs from `meta`,
+/// including the asset index that was previously hidden inside
+/// the client. Delisted entries are returned labelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniverseEntry {
+    pub name: String,
+    pub asset_index: usize,
+    pub sz_decimals: i32,
+    pub max_leverage: i32,
+    pub only_isolated: bool,
+    pub is_delisted: bool,
 }
 
 type MetaAndAssetCtxsResponse = (MetaResponse, Vec<RestAssetCtx>);
@@ -455,6 +508,14 @@ struct RestAssetCtx {
 #[allow(dead_code)]
 struct ClearinghouseStateResponse {
     margin_summary: MarginSummary,
+    /// Hyperliquid's `withdrawable` already nets out margin used by open
+    /// positions AND resting orders. It is the only venue field that reflects
+    /// order margin; `totalMarginUsed` covers positions only.
+    #[serde(default)]
+    withdrawable: Option<String>,
+    /// Maintenance margin requirement (venue `crossMaintenanceMarginUsed`).
+    #[serde(default)]
+    cross_maintenance_margin_used: Option<String>,
     asset_positions: Vec<AssetPosition>,
 }
 
@@ -608,7 +669,14 @@ pub(crate) fn map_perp_state(
         .as_deref()
         .and_then(parse_decimal)
         .unwrap_or(Decimal::ZERO);
-    let free = equity - margin_used;
+    let free = state
+        .withdrawable
+        .as_deref()
+        .and_then(parse_decimal)
+        .unwrap_or_else(|| equity - margin_used);
+    // `withdrawable` nets positions + resting-order margin; the remainder is
+    // hold (typically order margin). Clamp at zero for rounding noise.
+    let hold = (equity - free - margin_used).max(Decimal::ZERO);
     // settled cash = accountValue − Σ uPnL(assetPositions) — the accounting
     // basis. NOT marginSummary.totalRawUsd: that field is the LIQUIDATION
     // basis (accountValue − notional), not cash (albatross #114 live:
@@ -625,9 +693,15 @@ pub(crate) fn map_perp_state(
         free,
         safe: None,
         usable: free,
-        hold: Decimal::ZERO,
+        hold,
         margin_used: Some(margin_used),
-        maintenance: Some(equity - margin_used),
+        maintenance: Some(
+            state
+                .cross_maintenance_margin_used
+                .as_deref()
+                .and_then(parse_decimal)
+                .unwrap_or(Decimal::ZERO),
+        ),
         settled_usd,
     })
 }
@@ -1690,6 +1764,93 @@ impl guilder_abstraction::ManageOrder for HyperliquidClient {
     }
 }
 
+impl HyperliquidClient {
+    /// Extension (single-source indexer): subscribe the ONE L2
+    /// book at an explicit nSigFigs resolution (Guilder uses 3:
+    /// nsf5 truncates ~10bp, nsf2 gaps, nsf3 reaches far with
+    /// depth). Same managed WS connection/fanout as
+    /// `subscribe_l2_snapshot`; the resolution is part of the
+    /// subscription identity so resolutions never alias.
+    /// Extension (single-source indexer): ONE aggregated
+    /// `metaAndAssetCtxs` call returning universe + contexts
+    /// together, so the indexer publishes guilder.universe and
+    /// guilder.asset_ctx from a single weight-20 REST call with
+    /// zero per-coin WS subscriptions.
+    pub async fn get_universe_and_contexts(
+        &self,
+    ) -> Result<(Vec<UniverseEntry>, Vec<AssetContext>), String> {
+        let resp = self
+            .info_post(
+                serde_json::json!({"type": "metaAndAssetCtxs"}),
+                20,
+                "get_universe_and_contexts",
+            )
+            .await?;
+        let (meta, ctxs) = parse_response::<Option<MetaAndAssetCtxsResponse>>(resp)
+            .await?
+            .ok_or_else(|| "metaAndAssetCtxs returned null".to_string())?;
+        let universe: Vec<UniverseEntry> = meta
+            .universe
+            .iter()
+            .enumerate()
+            .map(|(i, a)| UniverseEntry {
+                name: a.name.clone(),
+                asset_index: i,
+                sz_decimals: a.sz_decimals,
+                max_leverage: a.max_leverage,
+                only_isolated: a.only_isolated,
+                is_delisted: a.is_delisted,
+            })
+            .collect();
+        let mut contexts = Vec::with_capacity(meta.universe.len());
+        for (asset, ctx) in meta.universe.iter().zip(ctxs.iter()) {
+            let (Some(open_interest), Some(funding_rate), Some(mark_price), Some(day_volume)) = (
+                parse_decimal(&ctx.open_interest),
+                parse_decimal(&ctx.funding),
+                parse_decimal(&ctx.mark_px),
+                parse_decimal(&ctx.day_ntl_vlm),
+            ) else {
+                continue;
+            };
+            contexts.push(AssetContext {
+                symbol: asset.name.clone(),
+                open_interest,
+                funding_rate,
+                mark_price,
+                day_volume,
+                mid_price: ctx.mid_px.as_deref().and_then(parse_decimal),
+                oracle_price: ctx.oracle_px.as_deref().and_then(parse_decimal),
+                premium: ctx.premium.as_deref().and_then(parse_decimal),
+                prev_day_price: ctx.prev_day_px.as_deref().and_then(parse_decimal),
+                sz_decimals: asset.sz_decimals,
+            });
+        }
+        Ok((universe, contexts))
+    }
+
+    pub fn subscribe_l2_snapshot_nsf(
+        &self,
+        symbol: String,
+        n_sig_figs: u8,
+    ) -> BoxStream<Result<L2Snapshot, String>> {
+        let subscription = HyperliquidSubscription::L2Book {
+            coin: symbol,
+            n_sig_figs: Some(n_sig_figs),
+        };
+        Box::pin(managed_stream(
+            self.market_ws_manager.clone(),
+            subscription,
+            |msg: HyperliquidWsInboundMessage| {
+                if let Some(snapshot) = msg.as_l2_snapshot() {
+                    vec![Ok(snapshot)]
+                } else {
+                    vec![]
+                }
+            },
+        ))
+    }
+}
+
 #[async_trait]
 impl guilder_abstraction::SubscribeMarketData for HyperliquidClient {
     fn subscribe_l2_update(&self, symbol: String) -> BoxStream<Result<L2Update, String>> {
@@ -1699,7 +1860,7 @@ impl guilder_abstraction::SubscribeMarketData for HyperliquidClient {
     }
 
     fn subscribe_l2_snapshot(&self, symbol: String) -> BoxStream<Result<L2Snapshot, String>> {
-        let subscription = HyperliquidSubscription::L2Book { coin: symbol };
+        let subscription = HyperliquidSubscription::L2Book { coin: symbol, n_sig_figs: None };
         Box::pin(managed_stream(
             self.market_ws_manager.clone(),
             subscription,

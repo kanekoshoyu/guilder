@@ -771,15 +771,32 @@ fn codegen_client_rust(struct_name: &str, config: &YamlConfig) -> String {
         }
     }
 
-    // imports
-    if custom_types.is_empty() {
-        code.push_str("use guilder_abstraction;\n");
-    } else {
-        code.push_str(&format!(
-            "use guilder_abstraction::{{self, {}}};\n",
-            custom_types.join(", ")
-        ));
+    // imports: custom_types hold verbatim type strings (e.g.
+    // "Result<Vec<Position>, String>"); import only the bare
+    // abstraction type names inside them, root-only (0.1.30).
+    let mut import_types: Vec<String> = vec!["BoxStream".to_string()];
+    for ty in &custom_types {
+        for ident in ty.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if ident.is_empty()
+                || !ident.chars().next().unwrap().is_ascii_uppercase()
+                || matches!(
+                    ident,
+                    "Result" | "Option" | "Vec" | "HashMap" | "String" | "Decimal"
+                )
+                || import_types.iter().any(|x| x == ident)
+            {
+                continue;
+            }
+            import_types.push(ident.to_string());
+        }
     }
+    code.push_str(&format!(
+        "use guilder_abstraction::{{self, {}}};\n",
+        import_types.join(", ")
+    ));
+    code.push_str("use async_trait::async_trait;\n");
+    code.push_str("use rust_decimal::Decimal;\n");
+    code.push_str("use std::collections::HashMap;\n");
     let has_stream = config.traits.iter().any(|tr| {
         tr.r#async
             && tr
@@ -807,7 +824,7 @@ fn codegen_client_rust(struct_name: &str, config: &YamlConfig) -> String {
     // trait impl stubs
     for tr in config.traits.iter().filter(|t| t.template) {
         let allow = if tr.r#async {
-            "#[allow(unused_variables)]\n#[allow(async_fn_in_trait)]\n"
+            "#[allow(unused_variables)]\n#[async_trait]\n"
         } else {
             "#[allow(unused_variables)]\n"
         };
@@ -833,6 +850,8 @@ fn codegen_client_rust(struct_name: &str, config: &YamlConfig) -> String {
             };
             let body = if is_streaming {
                 "Box::pin(stream::empty())"
+            } else if matches!(method.return_type, ValueType::Unit) {
+                ""
             } else {
                 "Err(\"not implemented\".to_string())"
             };
@@ -858,7 +877,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-guilder-abstraction = { version = "0.1" }
+guilder-abstraction = { version = "0.1.30" }
+async-trait = "0.1"
+rust_decimal = "1"
 reqwest = { version = "0.12", features = ["json"] }
 futures-core = "0.3"
 futures-util = "0.3"

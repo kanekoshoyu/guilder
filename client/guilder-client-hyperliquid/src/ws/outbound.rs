@@ -15,9 +15,11 @@ pub(crate) struct CancelAction {
 #[derive(Clone, Debug)]
 pub(crate) enum HyperliquidWsOutboundMessage {
     /// Subscribe to an l2Book channel for a specific coin.
-    SubscribeL2Book { coin: String },
+    SubscribeL2Book { coin: String, n_sig_figs: Option<u8> },
     /// Subscribe to the trades channel for a specific coin.
     SubscribeTrades { coin: String },
+    /// Subscribe to the candle channel for a specific coin/interval.
+    SubscribeCandle { coin: String, interval: String },
     /// Subscribe to the activeAssetCtx channel for a specific coin.
     SubscribeActiveAssetCtx { coin: String },
     /// Subscribe to the user events channel for a specific address.
@@ -44,19 +46,27 @@ impl HyperliquidWsOutboundMessage {
     /// Serialize to the JSON text format expected by Hyperliquid's WS endpoint.
     pub fn to_json(&self) -> String {
         match self {
-            HyperliquidWsOutboundMessage::SubscribeL2Book { coin } => serde_json::json!({
-                "method": "subscribe",
-                "subscription": {
-                    "type": "l2Book",
-                    "coin": coin,
+            HyperliquidWsOutboundMessage::SubscribeL2Book { coin, n_sig_figs } => {
+                let mut sub = serde_json::json!({"type": "l2Book", "coin": coin});
+                if let Some(nsf) = n_sig_figs {
+                    sub["nSigFigs"] = serde_json::json!(nsf);
                 }
-            })
-            .to_string(),
+                serde_json::json!({"method": "subscribe", "subscription": sub}).to_string()
+            }
             HyperliquidWsOutboundMessage::SubscribeTrades { coin } => serde_json::json!({
                 "method": "subscribe",
                 "subscription": {
                     "type": "trades",
                     "coin": coin,
+                }
+            })
+            .to_string(),
+            HyperliquidWsOutboundMessage::SubscribeCandle { coin, interval } => serde_json::json!({
+                "method": "subscribe",
+                "subscription": {
+                    "type": "candle",
+                    "coin": coin,
+                    "interval": interval,
                 }
             })
             .to_string(),

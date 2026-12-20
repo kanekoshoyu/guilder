@@ -4,14 +4,15 @@
 - Bump `guilder-abstraction` minimum to 0.1.30 (root-only uniformity, liquidation-map types at crate root)
 
 ## guilder-client-hyperliquid 0.7.11 — 2026-12-21
-- Bump `guilder-abstraction` minimum to 0.1.30
-
-## guilder-client-binance 0.2.1 — 2026-12-21
-- Bump `guilder-abstraction` minimum to 0.1.30
-- Fix trait impls for `#[async_trait]` traits (`async-trait` dependency added); crate now compiles against 0.1.30
+- Port albatross vendored-fork extensions upstream: `extensions` module (`Candle`/`TradePrint`/`AccountState`/discovery, paced REST + usage totals), `UniverseEntry`/`get_universe_and_contexts`, `subscribe_l2_snapshot_nsf` (nSigFigs in subscription identity), WS candle/trades, log demotions, perp `withdrawable`/`hold`/maintenance fix
+- Bump `guilder-abstraction` dependency to 0.1.30 (root-only); publish abstraction 0.1.30 first, then this crate
 
 ## guilder-abstraction 0.1.30 — 2026-12-21
 - Fold exchange + liquidation into `abstraction/trading.yaml` (only source); hand-written modules deleted, codegen regenerates everything incl. lib.rs. Root-only uniformity: all items flat at crate root, `exchange::`/`liquidation::` submodule paths deliberately removed and not to be restored. Root API names/signatures identical to 0.1.29.
+
+## guilder-client-binance 0.2.1 — 2026-12-21
+- Bump `guilder-abstraction` 0.1.23 → 0.1.30 (root-only; no submodule paths used). Migrate trait impls to `#[async_trait]` (new `async-trait` dependency), matching the abstraction traits and the Hyperliquid client; stub behaviour unchanged
+- Template client regenerated against 0.1.30 (pin `0.1` → `0.1.30`, version stays 0.1.0, unpublished): codegen now emits compilable scaffold imports, `#[async_trait]` impls, and unit-returning stubs
 
 ## guilder-abstraction 0.1.29 — 2026-12-20
 - Add hand-written `exchange` module: `Exchange` supertrait/handle, `Environment`, ledger/snapshot/error/budget/agent-approval/cloid/instrument-rules types (new `uuid` dependency)

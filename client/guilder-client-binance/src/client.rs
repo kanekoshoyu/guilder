@@ -29,7 +29,6 @@ impl Default for BinanceClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
 #[async_trait]
 impl guilder_abstraction::TestServer for BinanceClient {
     async fn ping(&self) -> Result<bool, String> {
@@ -42,7 +41,6 @@ impl guilder_abstraction::TestServer for BinanceClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
 #[async_trait]
 impl guilder_abstraction::GetMarketData for BinanceClient {
     async fn get_symbol(&self) -> Result<Vec<String>, String> {
@@ -83,7 +81,6 @@ impl guilder_abstraction::GetMarketData for BinanceClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
 #[async_trait]
 impl guilder_abstraction::ManageOrder for BinanceClient {
     async fn place_order(
@@ -120,7 +117,6 @@ impl guilder_abstraction::ManageOrder for BinanceClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
 #[async_trait]
 impl guilder_abstraction::SubscribeMarketData for BinanceClient {
     fn subscribe_l2_update(&self, symbol: String) -> BoxStream<Result<L2Update, String>> {
@@ -149,7 +145,6 @@ impl guilder_abstraction::SubscribeMarketData for BinanceClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
 #[async_trait]
 impl guilder_abstraction::GetAccountSnapshot for BinanceClient {
     async fn get_positions(&self) -> Result<Vec<Position>, String> {
@@ -170,7 +165,6 @@ impl guilder_abstraction::GetAccountSnapshot for BinanceClient {
 }
 
 #[allow(unused_variables)]
-#[allow(async_fn_in_trait)]
 #[async_trait]
 impl guilder_abstraction::SubscribeUserEvents for BinanceClient {
     fn subscribe_user_fills(&self) -> BoxStream<Result<UserFill, String>> {

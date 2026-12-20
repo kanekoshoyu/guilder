@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.11 — 2026-12-21
+
+### Added
+
+- **Indexer extensions ported upstream from the albatross vendored fork**
+  (single-source doctrine): new `extensions` module with `Candle` +
+  `subscribe_candle` / `get_candle_snapshot`, `TradePrint` +
+  `subscribe_trade_prints` (buyer/seller/hash preserved), `AccountState` +
+  `get_account_state(address)` for arbitrary addresses, and discovery
+  inputs `get_sub_accounts` / `get_vault_addresses` / `get_leaderboard`.
+  REST extension calls are paced (`acquire_paced`) at the client's hard
+  weight/min budget with unified usage totals (`RestUsageTotals`,
+  `rest_usage_totals()`); trader trait calls keep fail-fast behaviour.
+- `UniverseEntry` + `get_universe_and_contexts()` (one `metaAndAssetCtxs`
+  w20 call) and `subscribe_l2_snapshot_nsf(symbol, n_sig_figs)` — the L2
+  resolution is part of the subscription identity.
+- WS candle/trades subscriptions in the managed manager; routine
+  reconnect/close logging demoted from warn.
+
+### Fixed
+
+- Perp balance row: `free` from venue `withdrawable` (nets position +
+  resting-order margin), `hold` derived, `maintenance` from
+  `crossMaintenanceMarginUsed` instead of `equity - margin_used`.
+- Rate limiter: over-budget single paced call admitted on a drained
+  window instead of panicking/deadlocking; 429s recorded in usage totals.
+
+### Changed
+
+- Bump `guilder-abstraction` dependency to 0.1.30 (root-only uniformity).
+  Publish order: `guilder-abstraction` 0.1.30 must reach crates.io before
+  this crate can publish.
+
 ## 0.7.8 — 2026-09-30
 
 ### Fixed
