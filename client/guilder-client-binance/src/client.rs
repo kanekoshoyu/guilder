@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use futures_util::stream;
 use guilder_abstraction::{
     self, AccountBalance, AssetContext, BoxStream, Deposit, Fill, FundingPayment, L2Snapshot,
@@ -29,6 +30,7 @@ impl Default for BinanceClient {
 
 #[allow(unused_variables)]
 #[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::TestServer for BinanceClient {
     async fn ping(&self) -> Result<bool, String> {
         unimplemented!()
@@ -41,6 +43,7 @@ impl guilder_abstraction::TestServer for BinanceClient {
 
 #[allow(unused_variables)]
 #[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::GetMarketData for BinanceClient {
     async fn get_symbol(&self) -> Result<Vec<String>, String> {
         unimplemented!()
@@ -81,6 +84,7 @@ impl guilder_abstraction::GetMarketData for BinanceClient {
 
 #[allow(unused_variables)]
 #[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::ManageOrder for BinanceClient {
     async fn place_order(
         &self,
@@ -117,6 +121,7 @@ impl guilder_abstraction::ManageOrder for BinanceClient {
 
 #[allow(unused_variables)]
 #[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::SubscribeMarketData for BinanceClient {
     fn subscribe_l2_update(&self, symbol: String) -> BoxStream<Result<L2Update, String>> {
         Box::pin(stream::pending())
@@ -145,6 +150,7 @@ impl guilder_abstraction::SubscribeMarketData for BinanceClient {
 
 #[allow(unused_variables)]
 #[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::GetAccountSnapshot for BinanceClient {
     async fn get_positions(&self) -> Result<Vec<Position>, String> {
         unimplemented!()
@@ -165,6 +171,7 @@ impl guilder_abstraction::GetAccountSnapshot for BinanceClient {
 
 #[allow(unused_variables)]
 #[allow(async_fn_in_trait)]
+#[async_trait]
 impl guilder_abstraction::SubscribeUserEvents for BinanceClient {
     fn subscribe_user_fills(&self) -> BoxStream<Result<UserFill, String>> {
         Box::pin(stream::pending())
@@ -201,6 +208,7 @@ impl guilder_abstraction::SubscribeUserEvents for BinanceClient {
     }
 }
 
+#[async_trait]
 impl guilder_abstraction::SubscribeMarketDataOps for BinanceClient {
     async fn unsubscribe_market_data(&self, _symbol: String) {
     }

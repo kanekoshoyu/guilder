@@ -1,5 +1,15 @@
 # Changelog
 
+## guilder-core 0.8.4 — 2026-12-21
+- Bump `guilder-abstraction` minimum to 0.1.30 (root-only uniformity, liquidation-map types at crate root)
+
+## guilder-client-hyperliquid 0.7.11 — 2026-12-21
+- Bump `guilder-abstraction` minimum to 0.1.30
+
+## guilder-client-binance 0.2.1 — 2026-12-21
+- Bump `guilder-abstraction` minimum to 0.1.30
+- Fix trait impls for `#[async_trait]` traits (`async-trait` dependency added); crate now compiles against 0.1.30
+
 ## guilder-abstraction 0.1.30 — 2026-12-21
 - Fold exchange + liquidation into `abstraction/trading.yaml` (only source); hand-written modules deleted, codegen regenerates everything incl. lib.rs. Root-only uniformity: all items flat at crate root, `exchange::`/`liquidation::` submodule paths deliberately removed and not to be restored. Root API names/signatures identical to 0.1.29.
 
