@@ -30,7 +30,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response = client
         .get_info_or_orders(GetInfoOrOrdersRequest::MetaRequest(MetaRequest {
             type_: "meta".to_string(),
-            extra: Default::default(),
         }))
         .await?;
     let GetInfoOrOrdersResponse::MetaResponse(meta) = response else {

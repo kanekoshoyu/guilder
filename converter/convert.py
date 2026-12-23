@@ -61,7 +61,7 @@ from pathlib import Path
 
 import yaml
 
-CONVERTER_VERSION = "0.4.0"
+CONVERTER_VERSION = "0.5.0"
 HTTP_METHODS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
 
 
@@ -1356,6 +1356,7 @@ class _ModelDef:
     kind: str = ""  # struct | enum | union | alias
     fields: list = field(default_factory=list)  # (wire, rust, type, attrs)
     variants: list = field(default_factory=list)  # (variant, type, schema)
+    discriminator: list = field(default_factory=list)  # (wire, variant, type)
     enum_values: list = field(default_factory=list)
     alias_target: str = ""
     expanded: bool = False
@@ -1823,8 +1824,36 @@ class RustModels:
     def render(self, header_lines: list) -> str:
         self.expand_all()
         defaultable = self._defaultable()
-        body: list = []
-        if any(d.kind == "union" for d in self.defs.values()):
+        body: list = [
+            "/// Pack a typed model as MsgPack (named/map form) -- the",
+            "/// production wire form where we control both ends. Same",
+            "/// struct as the JSON form; venue wire stays JSON.",
+            "pub fn to_msgpack<T: Serialize>(value: &T) "
+            "-> Result<Vec<u8>, rmp_serde::encode::Error> {",
+            "    rmp_serde::to_vec_named(value)",
+            "}",
+            "",
+            "/// Decode a typed model from MsgPack (named/map form).",
+            "pub fn from_msgpack<T: serde::de::DeserializeOwned>(",
+            "    bytes: &[u8],",
+            ") -> Result<T, rmp_serde::decode::Error> {",
+            "    rmp_serde::from_slice(bytes)",
+            "}",
+            "",
+            "/// Encode a typed model as a JSON string (test/debug form).",
+            "pub fn to_json<T: Serialize>(value: &T) "
+            "-> Result<String, serde_json::Error> {",
+            "    serde_json::to_string(value)",
+            "}",
+            "",
+            "/// Decode a typed model from a JSON string (test/debug form).",
+            "pub fn from_json<T: serde::de::DeserializeOwned>(text: &str) "
+            "-> Result<T, serde_json::Error> {",
+            "    serde_json::from_str(text)",
+            "}",
+            "",
+        ]
+        if any(d.kind == "union" and not d.discriminator for d in self.defs.values()):
             body.extend([
                 "fn decode_variant<T: serde::de::DeserializeOwned>(",
                 "    value: &serde_json::Value,",
@@ -1880,12 +1909,14 @@ class RustModels:
                 else:
                     lines.append(attr_line)
             lines.append(f"    pub {rust_name}: {type_t},")
-        lines.extend([
-            "    /// Unknown fields, preserved verbatim.",
-            "    #[serde(flatten, default)]",
-            "    pub extra: BTreeMap<String, serde_json::Value>,",
-            "}",
-        ])
+        # No flatten `extra` map: serde flatten buffers every field
+        # (hot-path cost) and breaks non-self-describing formats
+        # (MsgPack). Unknown fields are ignored; unknown enum/union
+        # values are still preserved.
+        if not definition.fields:
+            lines[-1] = f"pub struct {name} {{}}"
+            return lines
+        lines.append("}")
         return lines
 
     def _render_enum(self, definition: _ModelDef) -> list:
@@ -1938,6 +1969,8 @@ class RustModels:
         return lines
 
     def _render_union(self, definition: _ModelDef) -> list:
+        if definition.discriminator:
+            return self._render_discriminated_union(definition)
         name = definition.name
         lines = [
             "/// One of the spec variants; unmatched payloads are preserved.",
@@ -2062,6 +2095,196 @@ class RustModels:
             lines.append("}")
         return lines
 
+    def _render_discriminated_union(self, definition: _ModelDef) -> list:
+        """Channel-discriminated union (WsEvent): peek `channel`,
+        then decode that variant directly from the JSON string /
+        MsgPack bytes. No Value DOM, no score dispatch, no clone.
+        Unknown channels decode as Unknown(Value). No generic
+        Deserialize impl: use from_json_str / from_msgpack_slice
+        (the fast paths); Serialize is implemented."""
+        name = definition.name
+        seen = set()
+        arms = []
+        for wire, variant, type_t in definition.discriminator:
+            if wire in seen:
+                continue
+            seen.add(wire)
+            arms.append((wire, variant, type_t))
+        lines = [
+            "/// Channel-discriminated event union; decode with",
+            "/// `from_json_str` (venue wire / test) or",
+            "/// `from_msgpack_slice` (packed production form).",
+            "#[derive(Debug, Clone, PartialEq)]",
+            "#[allow(clippy::large_enum_variant)]",
+            f"pub enum {name} {{",
+        ]
+        for variant, type_t, _schema in definition.variants:
+            decl = f"    {variant}({type_t}),"
+            if len(decl) <= 100:
+                lines.append(decl)
+            else:
+                lines.extend([f"    {variant}(", f"        {type_t},", "    ),"])
+        lines.extend([
+            "    Unknown(serde_json::Value),",
+            "}",
+            "",
+            f"impl Default for {name} {{",
+            "    fn default() -> Self {",
+            "        Self::Unknown(serde_json::Value::Null)",
+            "    }",
+            "}",
+            "",
+            f"impl Serialize for {name} {{",
+            "    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>",
+            "    where",
+            "        S: serde::Serializer,",
+            "    {",
+            "        match self {",
+        ])
+        for variant, _type_t, _schema in definition.variants:
+            arm = f"            Self::{variant}(value) => value.serialize(serializer),"
+            if len(arm) <= 100:
+                lines.append(arm)
+            else:
+                lines.extend([
+                    f"            Self::{variant}(value) => {{",
+                    "                value.serialize(serializer)",
+                    "            }",
+                ])
+        lines.extend([
+            "            Self::Unknown(value) => value.serialize(serializer),",
+            "        }",
+            "    }",
+            "}",
+            "",
+            f"impl {name} {{",
+            "    /// Decode from a JSON string: peek `channel`, decode",
+            "    /// that variant directly. No Value DOM / scoring.",
+            "    pub fn from_json_str(text: &str) "
+            "-> Result<Self, serde_json::Error> {",
+            "        match peek_channel_json(text) {",
+        ])
+        for wire, variant, type_t in arms:
+            wire_q = _toml_string(wire)
+            single = (f"            Some({_toml_string(wire)}) => "
+                      f"serde_json::from_str::<{type_t}>(text)"
+                      f".map(Self::{variant}),")
+            if len(single) <= 100:
+                lines.append(single)
+            else:
+                lines.append(f"            Some({_toml_string(wire)}) => {{")
+                inner = (f"                serde_json::from_str::<{type_t}>(text)"
+                         f".map(Self::{variant})")
+                if len(inner) <= 100:
+                    lines.append(inner)
+                    lines.append("            }")
+                else:
+                    first = (f"            Some({wire_q}) => "
+                             f"serde_json::from_str::<{type_t}>(text)")
+                    if len(first) <= 100:
+                        lines.pop()
+                        lines.append(first)
+                        lines.append(
+                            f"                .map(Self::{variant}),")
+                    else:
+                        lines.append(
+                            f"                serde_json::from_str::<{type_t}>(text)")
+                        lines.append(
+                            f"                    .map(Self::{variant})")
+                        lines.append("            }")
+        lines.extend([
+            "            _ => Ok(Self::Unknown(",
+            "                serde_json::from_str(text)"
+            ".unwrap_or(serde_json::Value::Null),",
+            "            )),",
+            "        }",
+            "    }",
+            "",
+            "    /// Decode from MsgPack (named/map form, as produced",
+            "    /// by `to_msgpack_vec`): peek `channel`, decode that",
+            "    /// variant directly.",
+            "    pub fn from_msgpack_slice(bytes: &[u8]) "
+            "-> Result<Self, rmp_serde::decode::Error> {",
+            "        #[derive(Deserialize)]",
+            "        struct Peek {",
+            "            channel: String,",
+            "        }",
+            "        let channel = rmp_serde::from_slice::<Peek>(bytes)",
+            "            .map(|peek| peek.channel)",
+            "            .ok();",
+            "        match channel.as_deref() {",
+        ])
+        for wire, variant, type_t in arms:
+            wire_q = _toml_string(wire)
+            single = (f"            Some({_toml_string(wire)}) => "
+                      f"rmp_serde::from_slice::<{type_t}>(bytes)"
+                      f".map(Self::{variant}),")
+            if len(single) <= 100:
+                lines.append(single)
+            else:
+                lines.append(f"            Some({_toml_string(wire)}) => {{")
+                inner = (f"                rmp_serde::from_slice::<{type_t}>(bytes)"
+                         f".map(Self::{variant})")
+                if len(inner) <= 100:
+                    lines.append(inner)
+                    lines.append("            }")
+                else:
+                    first = (f"            Some({wire_q}) => "
+                             f"rmp_serde::from_slice::<{type_t}>(bytes)")
+                    if len(first) <= 100:
+                        lines.pop()
+                        lines.append(first)
+                        lines.append(
+                            f"                .map(Self::{variant}),")
+                    else:
+                        lines.append(
+                            f"                rmp_serde::from_slice::<{type_t}>(bytes)")
+                        lines.append(
+                            f"                    .map(Self::{variant})")
+                        lines.append("            }")
+        lines.extend([
+            "            _ => Ok(Self::Unknown(",
+            "                rmp_serde::from_slice(bytes)"
+            ".unwrap_or(serde_json::Value::Null),",
+            "            )),",
+            "        }",
+            "    }",
+            "",
+            "    /// JSON string form (venue wire / test / debug).",
+            "    pub fn to_json_string(&self) "
+            "-> Result<String, serde_json::Error> {",
+            "        serde_json::to_string(self)",
+            "    }",
+            "",
+            "    /// MsgPack packed form (production, where we control",
+            "    /// both ends). Same typed struct as the JSON form.",
+            "    pub fn to_msgpack_vec(&self) "
+            "-> Result<Vec<u8>, rmp_serde::encode::Error> {",
+            "        rmp_serde::to_vec_named(self)",
+            "    }",
+            "}",
+            "",
+            "/// Peek the `channel` discriminator without building a DOM:",
+            "/// fast prefix scan (venue envelope puts channel first),",
+            "/// else a borrowing peek struct that skips other fields.",
+            "fn peek_channel_json(text: &str) -> Option<&str> {",
+            "    let trimmed = text.trim_start();",
+            '    if let Some(rest) = trimmed.strip_prefix("{\\"channel\\":\\"") {',
+            "        if let Some(end) = rest.find('\"') {",
+            "            return Some(&rest[..end]);",
+            "        }",
+            "    }",
+            "    #[derive(Deserialize)]",
+            "    struct Peek<'a> {",
+            "        channel: &'a str,",
+            "    }",
+            "    serde_json::from_str::<Peek>(text)",
+            "        .ok()",
+            "        .map(|peek| peek.channel)",
+            "}",
+        ])
+        return lines
+
 
 def _models_header(spec: dict, spec_sha256: str, module: str) -> list:
     title = _clean_comment(str(spec["info"].get("title", "API")))
@@ -2072,7 +2295,11 @@ def _models_header(spec: dict, spec_sha256: str, module: str) -> list:
         "",
         f"//! Typed payload models (`{module}`) generated from the spec",
         "//! schemas: serde structs/enums for every modelled payload.",
-        "//! Unknown enum values and unknown fields are preserved;",
+        "//! Unknown enum/union values are preserved; unknown",
+        "//! fields are ignored (no flatten extra: hot-path cost",
+        "//! and MsgPack incompatibility). JSON string form for",
+        "//! test/debug, MsgPack packed form for production where",
+        "//! we control both ends (to_msgpack/from_msgpack).",
         "//! unmatched union payloads decode as `Unknown(Value)`.",
     ]
 
@@ -2717,11 +2944,12 @@ def generate_rust_cargo_toml(spec: dict, spec_sha256: str, crate_name: str,
         # preserve_order: typed/Value map order is load-bearing for
         # msgpack signing and must survive a to_value round-trip.
         'serde_json = { version = "1", features = ["preserve_order"] }',
+        # Typed models pack/unpack MsgPack (same structs as JSON).
+        'rmp-serde = "1"',
     ])
     if signing:
         lines.extend([
             'k256 = { version = "0.13", features = ["ecdsa"] }',
-            'rmp-serde = "1"',
             'sha3 = "0.11"',
         ])
     if ws:
@@ -3088,6 +3316,18 @@ impl WsClient {
     /// through as JSON strings; protocol ping/pong/frame messages
     /// are handled internally and never returned.
     pub async fn next_event_raw(&mut self) -> Result<Option<serde_json::Value>, WsError> {
+        match self.next_text().await? {
+            None => Ok(None),
+            Some(text) => Ok(Some(match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(_) => serde_json::Value::String(text),
+            })),
+        }
+    }
+
+    /// Next text frame verbatim (typed decode goes through here,
+    /// straight from the string -- no intermediate Value DOM).
+    pub async fn next_text(&mut self) -> Result<Option<String>, WsError> {
         loop {
             match self.stream.next().await {
                 None => return Ok(None),
@@ -3095,14 +3335,11 @@ impl WsClient {
                     return Err(WsError::Transport(error.to_string()));
                 }
                 Some(Ok(Message::Text(text))) => {
-                    return Ok(Some(match serde_json::from_str(text.as_str()) {
-                        Ok(value) => value,
-                        Err(_) => serde_json::Value::String(text.to_string()),
-                    }));
+                    return Ok(Some(text.to_string()));
                 }
                 Some(Ok(Message::Binary(bytes))) => {
-                    if let Ok(value) = serde_json::from_slice(&bytes) {
-                        return Ok(Some(value));
+                    if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+                        return Ok(Some(text));
                     }
                 }
                 Some(Ok(Message::Ping(_))) => {
@@ -3324,12 +3561,15 @@ def _ws_models(spec: dict):
             type_name = models.register_named(
                 f"{rust_type_name(wire)}Event", node)
             variant = _rust_variant_name(wire, taken)
-            variants.append((variant, type_name, node))
+            variants.append((variant, type_name, node, wire))
             _ = message_name
     if variants:
         definition = _ModelDef(
             name="WsEvent", schema={"oneOf": [v[2] for v in variants]},
-            kind="union", variants=variants, expanded=True)
+            kind="union",
+            variants=[(v[0], v[1], v[2]) for v in variants],
+            discriminator=[(v[3], v[0], v[1]) for v in variants],
+            expanded=True)
         if "WsEvent" not in models.defs:
             models.defs["WsEvent"] = definition
             models.order.append("WsEvent")
@@ -3397,12 +3637,13 @@ def generate_rust_ws(spec: dict, ws_spec_sha256: str,
             "    /// unmodelled channels decode as `WsEvent::Unknown`.",
             "    pub async fn next_event(&mut self) "
             "-> Result<Option<crate::ws_models::WsEvent>, WsError> {",
-            "        match self.next_event_raw().await? {",
+            "        match self.next_text().await? {",
             "            None => Ok(None),",
-            "            Some(value) => Ok(Some(",
-            "                serde_json::from_value::<crate::ws_models::WsEvent>(value)"
+            "            Some(text) => Ok(Some(",
+            "                crate::ws_models::WsEvent::from_json_str(&text)"
             ".unwrap_or_else(|_| {",
-            "                    crate::ws_models::WsEvent::Unknown(serde_json::Value::Null)",
+            "                    crate::ws_models::WsEvent::Unknown("
+            "serde_json::Value::Null)",
             "                }),",
             "            )),",
             "        }",

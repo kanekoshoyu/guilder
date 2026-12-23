@@ -123,14 +123,17 @@ class TypedPayloadTests(unittest.TestCase):
         self.assertIn('Some("meta") => score += 100', self.models)
         self.assertIn('Some("openOrders") => score += 100', self.models)
 
-    def test_unknown_enum_and_fields_preserved(self):
+    def test_unknown_enum_preserved_no_flatten_extra(self):
         self.assertIn("pub enum InfoRequestType {", self.models)
         self.assertIn("Known(InfoRequestTypeKnown)", self.models)
         self.assertIn("Unknown(String)", self.models)
         self.assertIn("#[serde(untagged)]", self.models)
-        self.assertIn("pub extra: BTreeMap<String, serde_json::Value>",
+        self.assertNotIn("pub extra: BTreeMap<String, serde_json::Value>",
                       self.models)
-        self.assertIn("#[serde(flatten, default)]", self.models)
+        # No flatten extra: buffers hot structs, breaks MsgPack.
+        self.assertNotIn("#[serde(flatten", self.models)
+        self.assertIn("pub fn to_msgpack", self.models)
+        self.assertIn("pub fn from_msgpack", self.models)
 
     def test_typed_ws_subscription_and_event(self):
         self.assertIn("subscription: crate::ws_models::SubL2Book", self.ws)
@@ -140,6 +143,11 @@ class TypedPayloadTests(unittest.TestCase):
         self.assertIn("pub struct SubL2Book {", self.ws_models)
         # Raw escape hatches remain.
         self.assertIn("next_event_raw", self.ws)
+        # Channel-first fast path, no score dispatch for WsEvent.
+        self.assertIn("WsEvent::from_json_str", self.ws)
+        self.assertIn("pub fn from_json_str", self.ws_models)
+        self.assertIn("pub fn from_msgpack_slice", self.ws_models)
+        self.assertNotIn("score_ws_event", self.ws_models)
 
 
 class SigningTests(unittest.TestCase):
