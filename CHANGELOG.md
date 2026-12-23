@@ -2,7 +2,7 @@
 
 ## guilder-middleware 0.1.0 / guilder-client-hyperliquid 0.8.1 — 2026-12-23
 - Rename: `guilder-hal` -> `guilder-middleware` (crate dir `hal/` -> `middleware/`, lib `guilder_middleware`, `HalConfig` -> `MiddlewareConfig`). Guilder is an exchange library, not hardware; the STM32 HAL was a thinking model only, never the name.
-- `guilder-hal` 0.1.0 is **deprecated, not yanked**: published `guilder-client-hyperliquid` 0.8.0 depends on it, so yanking would break fresh resolution of 0.8.0. Do not use it in new code.
+- `guilder-hal` 0.1.0 is **deleted from crates.io** (website-only action; API token gets 403). HL 0.8.0 depended on it and no longer resolves fresh — use HL 0.8.1 / `guilder-middleware`.
 - HL 0.8.1: depends on `guilder-middleware` 0.1.0, `hal_adapter` -> `middleware_adapter`, config field `hal` -> `middleware`. No behaviour change. Abstraction 0.2.0 / core 0.9.0 unchanged.
 
 ## guilder-client-hyperliquid 0.8.0 — 2026-12-23
