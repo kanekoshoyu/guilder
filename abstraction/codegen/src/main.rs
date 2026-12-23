@@ -23,6 +23,10 @@ impl ProgrammingLanguage {
 
 #[derive(Deserialize, Debug, Clone)]
 struct YamlConfig {
+    #[serde(default)]
+    metadata: Metadata,
+    #[serde(skip)]
+    content_sha256: String,
     traits: Vec<Trait>,
     structs: Vec<Struct>,
     #[serde(default)]
@@ -42,6 +46,8 @@ struct YamlConfig {
     rust_impls: Vec<RustImpl>,
 }
 
+#[derive(Deserialize, Debug, Clone, Default)]
+struct Metadata { #[serde(default)] version: String }
 #[derive(Deserialize, Debug, Clone)]
 struct Constant {
     name: String,
@@ -396,7 +402,10 @@ fn parse_value_type(value: &str) -> Result<ValueType, String> {
 
 fn parse_yaml(file_path: impl AsRef<std::path::Path>) -> YamlConfig {
     let file_content = std::fs::read_to_string(file_path).expect("Failed to read YAML file");
-    let config: YamlConfig = serde_yaml::from_str(&file_content).expect("Failed to parse YAML");
+    let mut config: YamlConfig = serde_yaml::from_str(&file_content).expect("Failed to parse YAML");
+    use sha2::Digest;
+    config.content_sha256 = format!("{:x}", sha2::Sha256::digest(file_content.as_bytes()));
+    assert!(!config.metadata.version.is_empty(), "trading.yaml metadata.version required (ABS-1)");
     config
 }
 
@@ -478,6 +487,8 @@ fn codegen_str_rust(config: YamlConfig) -> String {
     }
     code.push('\n');
 
+    code.push_str(&format!("pub const TRADING_YAML_VERSION: &str = {:?};\n", config.metadata.version));
+    code.push_str(&format!("pub const TRADING_YAML_SHA256: &str = {:?};\n\n", config.content_sha256));
     // constants
     for c in &config.constants {
         if let Some(desc) = &c.description {
@@ -877,7 +888,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-guilder-abstraction = { version = "0.1.30" }
+guilder-abstraction = { version = "0.2.0" }
 async-trait = "0.1"
 rust_decimal = "1"
 reqwest = { version = "0.12", features = ["json"] }

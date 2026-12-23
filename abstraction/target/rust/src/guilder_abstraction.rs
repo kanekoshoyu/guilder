@@ -13,6 +13,9 @@ use futures_core::Stream;
 
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send + 'static>>;
 
+pub const TRADING_YAML_VERSION: &str = "0.2.0";
+pub const TRADING_YAML_SHA256: &str = "d6e216466faa4143898b0d8d03621f072a0f759612aa4fa3482286f7e7cd52eb";
+
 /// sentinel AccountBalance token encoding the futures (perp) ledger row; abstraction-owned, consumers never compare directly
 pub const PERP_LEDGER_TOKEN: &str = "__PERP__";
 
@@ -57,6 +60,10 @@ pub enum OrderStatus {
 	Filled,
 	/// order cancelled
 	Cancelled,
+	/// order rejected by venue
+	Rejected,
+	/// order expired
+	Expired,
 }
 
 /// type of market
@@ -114,6 +121,32 @@ pub enum AssetClass {
 	Stablecoin,
 	/// fiat currency
 	Fiat,
+}
+
+/// typed stream error kind (ABS-2)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamErrorKind {
+	Reconnecting,
+	Gap,
+	AuthDead,
+	Stale,
+	Terminal,
+	Unsupported,
+}
+
+/// coalescible may drop-oldest counted, lossless never silent (ABS-2)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackpressurePolicy {
+	Coalescible,
+	Lossless,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResyncReason {
+	Gap,
+	Reconnect,
+	Stale,
+	SnapshotFirst,
 }
 
 /// venue environment; the mode IS the environment (one-network rule)
@@ -471,6 +504,77 @@ pub struct EcdsaSignature {
 	pub v: u8,
 }
 
+/// ABS type StreamError
+#[derive(Debug, Clone)]
+pub struct StreamError {
+	pub kind: StreamErrorKind,
+	pub message: String,
+	pub retry_after_ms: Option<i64>,
+}
+
+/// ABS type SubscriptionAck
+#[derive(Debug, Clone)]
+pub struct SubscriptionAck {
+	pub subscription_id: String,
+	pub stream: String,
+	pub generation: i64,
+	pub stale_after_ms: i64,
+}
+
+/// ABS type StreamHeartbeat
+#[derive(Debug, Clone)]
+pub struct StreamHeartbeat {
+	pub stream: String,
+	pub exchange_ts_ms: i64,
+	pub receive_ts_ms: i64,
+	pub sequence: i64,
+}
+
+/// ABS type Candle
+#[derive(Debug, Clone)]
+pub struct Candle {
+	pub symbol: String,
+	pub interval_ms: i64,
+	pub open_ts_ms: i64,
+	pub close_ts_ms: i64,
+	pub exchange_ts_ms: i64,
+	pub receive_ts_ms: i64,
+	pub open: Decimal,
+	pub high: Decimal,
+	pub low: Decimal,
+	pub close: Decimal,
+	pub volume: Decimal,
+	pub closed: bool,
+	pub sequence: i64,
+}
+
+/// ABS type MissingRange
+#[derive(Debug, Clone)]
+pub struct MissingRange {
+	pub from_ts_ms: i64,
+	pub to_ts_ms: i64,
+}
+
+/// ABS type WarmupValidity
+#[derive(Debug, Clone)]
+pub struct WarmupValidity {
+	pub complete: bool,
+	pub percent: Decimal,
+	pub missing_count: i64,
+	pub missing_ranges: Vec<MissingRange>,
+	pub request_id: String,
+}
+
+/// ABS type Provenance
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+	pub spec_version: String,
+	pub spec_sha256: String,
+	pub converter_version: String,
+	pub trading_yaml_version: String,
+	pub trading_yaml_sha256: String,
+}
+
 /// test server network connection
 #[async_trait]
 #[allow(async_fn_in_trait)]
@@ -599,6 +703,25 @@ pub trait ListingEventSource {
 	async fn get_current_universe(&self) -> Result<Vec<SymbolStatus>, String>;
 }
 
+/// candle stream, ack first then snapshot-first stream (ABS-3)
+#[async_trait]
+#[allow(async_fn_in_trait)]
+#[allow(clippy::too_many_arguments)]
+pub trait SubscribeCandles {
+	/// subscribe ack, ready when Ok
+	async fn subscribe_candles(&self, symbol: String, interval_ms: i64) -> Result<SubscriptionAck, StreamError>;
+	/// closed/open candle stream, typed errors
+	fn subscribe_candle_stream(&self, symbol: String, interval_ms: i64) -> BoxStream<Result<Candle, StreamError>>;
+}
+
+/// validity completeness, timestamp presence only (ABS-4)
+#[async_trait]
+#[allow(async_fn_in_trait)]
+#[allow(clippy::too_many_arguments)]
+pub trait WarmupSource {
+	async fn validity(&self, request_id: String, data_type: String, coins: Vec<String>, from_ts_ms: i64, to_ts_ms: i64) -> Result<WarmupValidity, StreamError>;
+}
+
 /// typed account/order contract every venue implements; market data is NOT part (indexer single-source)
 #[async_trait]
 #[allow(async_fn_in_trait)]
@@ -614,6 +737,14 @@ pub trait Exchange: ManageOrder + GetAccountSnapshot + SubscribeUserEvents + Tes
 	async fn verify_agent_approval(&self, agent_id: &str) -> Result<AgentApproval, ExchangeError>;
 	fn new_client_order_id(&self) -> ClientOrderId { ClientOrderId::new() }
 	fn instrument_rules(&self, sz_decimals: u8) -> InstrumentRules { InstrumentRules::new(sz_decimals) }
+}
+
+/// combined market-data venue (ABS-6)
+#[async_trait]
+#[allow(async_fn_in_trait)]
+#[allow(clippy::too_many_arguments)]
+pub trait MarketDataVenue: GetMarketData + SubscribeMarketData + SubscribeCandles + ListingEventSource + Send + Sync {
+	fn venue_id(&self) -> &'static str;
 }
 
 /// source serving the current liquidation map per symbol; None = no map built yet

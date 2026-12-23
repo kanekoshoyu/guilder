@@ -1,8 +1,9 @@
 [package]
 name = "guilder-abstraction-codegen"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 
 [dependencies]
 serde.workspace = true
 serde_yaml.workspace = true
+sha2 = "0.10"

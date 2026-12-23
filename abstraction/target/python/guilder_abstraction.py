@@ -26,6 +26,8 @@ class OrderStatus(Enum):
 	PartiallyFilled = 2
 	Filled = 3
 	Cancelled = 4
+	Rejected = 5
+	Expired = 6
 
 class MarketType(Enum):
 	"""type of market"""
@@ -57,6 +59,26 @@ class AssetClass(Enum):
 	Crypto = 1
 	Stablecoin = 2
 	Fiat = 3
+
+class StreamErrorKind(Enum):
+	"""typed stream error kind (ABS-2)"""
+	Reconnecting = 1
+	Gap = 2
+	AuthDead = 3
+	Stale = 4
+	Terminal = 5
+	Unsupported = 6
+
+class BackpressurePolicy(Enum):
+	"""coalescible may drop-oldest counted, lossless never silent (ABS-2)"""
+	Coalescible = 1
+	Lossless = 2
+
+class ResyncReason(Enum):
+	Gap = 1
+	Reconnect = 2
+	Stale = 3
+	SnapshotFirst = 4
 
 class Environment(Enum):
 	"""venue environment; the mode IS the environment (one-network rule)"""
@@ -362,6 +384,70 @@ class EcdsaSignature:
 		self.s = s
 		self.v = v
 
+class StreamError:
+	"""ABS type StreamError"""
+	def __init__(self, kind: StreamErrorKind, message: str, retry_after_ms: i64 | None):
+		self.kind = kind
+		self.message = message
+		self.retry_after_ms = retry_after_ms
+
+class SubscriptionAck:
+	"""ABS type SubscriptionAck"""
+	def __init__(self, subscription_id: str, stream: str, generation: int, stale_after_ms: int):
+		self.subscription_id = subscription_id
+		self.stream = stream
+		self.generation = generation
+		self.stale_after_ms = stale_after_ms
+
+class StreamHeartbeat:
+	"""ABS type StreamHeartbeat"""
+	def __init__(self, stream: str, exchange_ts_ms: int, receive_ts_ms: int, sequence: int):
+		self.stream = stream
+		self.exchange_ts_ms = exchange_ts_ms
+		self.receive_ts_ms = receive_ts_ms
+		self.sequence = sequence
+
+class Candle:
+	"""ABS type Candle"""
+	def __init__(self, symbol: str, interval_ms: int, open_ts_ms: int, close_ts_ms: int, exchange_ts_ms: int, receive_ts_ms: int, open: str, high: str, low: str, close: str, volume: str, closed: bool, sequence: int):
+		self.symbol = symbol
+		self.interval_ms = interval_ms
+		self.open_ts_ms = open_ts_ms
+		self.close_ts_ms = close_ts_ms
+		self.exchange_ts_ms = exchange_ts_ms
+		self.receive_ts_ms = receive_ts_ms
+		self.open = open
+		self.high = high
+		self.low = low
+		self.close = close
+		self.volume = volume
+		self.closed = closed
+		self.sequence = sequence
+
+class MissingRange:
+	"""ABS type MissingRange"""
+	def __init__(self, from_ts_ms: int, to_ts_ms: int):
+		self.from_ts_ms = from_ts_ms
+		self.to_ts_ms = to_ts_ms
+
+class WarmupValidity:
+	"""ABS type WarmupValidity"""
+	def __init__(self, complete: bool, percent: str, missing_count: int, missing_ranges: list[MissingRange], request_id: str):
+		self.complete = complete
+		self.percent = percent
+		self.missing_count = missing_count
+		self.missing_ranges = missing_ranges
+		self.request_id = request_id
+
+class Provenance:
+	"""ABS type Provenance"""
+	def __init__(self, spec_version: str, spec_sha256: str, converter_version: str, trading_yaml_version: str, trading_yaml_sha256: str):
+		self.spec_version = spec_version
+		self.spec_sha256 = spec_sha256
+		self.converter_version = converter_version
+		self.trading_yaml_version = trading_yaml_version
+		self.trading_yaml_sha256 = trading_yaml_sha256
+
 class TestServer(ABC):
 	"""test server network connection"""
 	@abstractmethod
@@ -566,6 +652,26 @@ class ListingEventSource(ABC):
 		pass
 
 
+class SubscribeCandles(ABC):
+	"""candle stream, ack first then snapshot-first stream (ABS-3)"""
+	@abstractmethod
+	async def subscribe_candles(self, symbol: str, interval_ms: int) -> Result<SubscriptionAck, StreamError>:
+		"""subscribe ack, ready when Ok"""
+		pass
+
+	@abstractmethod
+	async def subscribe_candle_stream(self, symbol: str, interval_ms: int) -> AsyncIterator[Result<Candle, StreamError>]:
+		"""closed/open candle stream, typed errors"""
+		pass
+
+
+class WarmupSource(ABC):
+	"""validity completeness, timestamp presence only (ABS-4)"""
+	@abstractmethod
+	async def validity(self, request_id: str, data_type: str, coins: list[str], from_ts_ms: int, to_ts_ms: int) -> Result<WarmupValidity, StreamError>:
+		pass
+
+
 class Exchange(ManageOrder, GetAccountSnapshot, SubscribeUserEvents, TestServer):
 	"""typed account/order contract every venue implements; market data is NOT part (indexer single-source)"""
 	@abstractmethod
@@ -600,6 +706,13 @@ class Exchange(ManageOrder, GetAccountSnapshot, SubscribeUserEvents, TestServer)
 
 	@abstractmethod
 	def instrument_rules(self, sz_decimals: int) -> InstrumentRules:
+		pass
+
+
+class MarketDataVenue(GetMarketData, SubscribeMarketData, SubscribeCandles, ListingEventSource):
+	"""combined market-data venue (ABS-6)"""
+	@abstractmethod
+	def venue_id(self) -> str:
 		pass
 
 

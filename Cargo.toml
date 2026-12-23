@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "core", # common trading components (orderbook, currency pair, account)
+    "hal", # shared HAL middleware (dedup/sequence/heartbeat/reconnect/resync/backpressure)
     "abstraction/codegen", # codegen for guilder trait code
     "abstraction/target/rust", # guilder trait in rust
     "client/*", # implementation of guilder trait
@@ -13,6 +14,7 @@ exclude = [
 
 [patch.crates-io]
 guilder-abstraction = { path = "abstraction/target/rust" }
+guilder-hal = { path = "hal" }
 
 [workspace.dependencies]
 # serde
