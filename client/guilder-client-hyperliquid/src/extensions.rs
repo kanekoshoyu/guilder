@@ -29,9 +29,9 @@
 //! unified inside the Guilder client. Trader trait calls keep
 //! their existing fail-fast limiter behaviour.
 
-use crate::client::{HyperliquidClient, HyperliquidNetwork};
-use crate::ws::manager::{managed_stream, HyperliquidSubscription};
-use crate::ws::HyperliquidWsInboundMessage;
+use crate::convert::HyperliquidWsInboundMessage;
+use crate::runtime::{managed_stream, HyperliquidSubscription};
+use crate::venue::{HyperliquidClient, HyperliquidNetwork};
 use guilder_abstraction::{BoxStream, OrderSide};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -324,7 +324,7 @@ impl HyperliquidClient {
             interval,
         };
         Box::pin(managed_stream(
-            self.market_ws_manager.clone(),
+            self.market_manager(),
             subscription,
             |msg: HyperliquidWsInboundMessage| match msg.as_candle() {
                 Some(candle) => vec![Ok(candle)],
@@ -362,7 +362,7 @@ impl HyperliquidClient {
     pub fn subscribe_trade_prints(&self, symbol: String) -> BoxStream<Result<TradePrint, String>> {
         let subscription = HyperliquidSubscription::Trades { coin: symbol };
         Box::pin(managed_stream(
-            self.market_ws_manager.clone(),
+            self.market_manager(),
             subscription,
             |msg: HyperliquidWsInboundMessage| match msg.as_trade_prints() {
                 Some(prints) => prints.into_iter().map(Ok).collect(),
@@ -416,26 +416,18 @@ impl HyperliquidClient {
         if self.network != HyperliquidNetwork::Mainnet {
             return Err("leaderboard is mainnet-only (stats-data)".to_string());
         }
-        let resp = self
-            .client
-            .get("https://stats-data.hyperliquid.xyz/Mainnet/leaderboard")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let status = resp.status();
-        if status.as_u16() == 429 {
-            self.rest_limiter.record_http_429();
-            return Err("http_429 leaderboard".to_string());
-        }
-        if !status.is_success() {
-            return Err(format!("leaderboard HTTP {status}"));
-        }
-        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-        Ok(map_leaderboard(&v))
+        // GAP (generated client): stats-data leaderboard is a GET on
+        // a different host, absent from the exchange-collection
+        // spec; the generated client has only POST /info, /exchange,
+        // /core and no generic GET. Fail closed instead of keeping a
+        // handwritten reqwest under-layer for one endpoint. Swap
+        // point: spec + converter generic/typed GET, then call it here.
+        let _ = map_leaderboard;
+        Err("leaderboard unavailable: stats-data GET not in generated exchange-collection client (spec gap)".to_string())
     }
 
     /// Cumulative REST usage for this client's unified budget.
-    pub fn rest_usage_totals(&self) -> crate::rate_limiter::RestUsageTotals {
+    pub fn rest_usage_totals(&self) -> crate::budget::RestUsageTotals {
         self.rest_limiter.usage_totals()
     }
 }

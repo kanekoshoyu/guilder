@@ -16,11 +16,19 @@ Design, deliberately small:
     one publishable Rust crate (Cargo.toml + src/lib.rs, reqwest +
     serde_json). Go/Python are stdlib-only at runtime; PyYAML is a
     converter-time dependency only.
-  * One method per operationId, typed path/query/header params,
-    JSON body passthrough, raw JSON response passthrough (unknown enum
-    values can never crash decode, CONV-GP-3.3).
-  * Signing/auth lifecycle are NOT generated (CONV-GP-3.2); the
-    generated client exposes an auth-header hook only.
+  * One method per operationId, typed path/query/header params.
+    Go/Python: JSON body + raw JSON response passthrough. Rust:
+    typed serde payloads (src/models.rs, src/ws_models.rs) wherever
+    the spec carries a schema -- discriminated info/exchange bodies
+    and WS messages included -- with unknown enum values and unknown
+    fields preserved, never a decode crash; raw Value only where
+    the spec has no schema.
+  * Signing: generated for the Rust target only when the spec (or a
+    --signing-descriptor overlay) carries a complete structured
+    x-signing descriptor for a known scheme
+    (hyperliquid-eip712-msgpack-phantom-agent -> src/signing.rs).
+    An absent/incomplete x-signing generates no signing code and is
+    never invented from prose; the auth-header hook remains.
   * Optional AsyncAPI 3 WebSocket spec (--ws-spec, Rust target only,
     CONV-RS-5.x): generates src/ws.rs in the same crate — connect,
     subscribe/unsubscribe, one typed helper per subscribe channel,
@@ -53,7 +61,7 @@ from pathlib import Path
 
 import yaml
 
-CONVERTER_VERSION = "0.3.0"
+CONVERTER_VERSION = "0.4.0"
 HTTP_METHODS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
 
 
@@ -78,6 +86,8 @@ class Operation:
     has_body: bool
     body_required: bool
     summary: str = ""
+    body_schema: dict = None  # requestBody JSON schema node, if modelled
+    response_schema: dict = None  # 2xx JSON schema node, if modelled
 
 
 # --------------------------------------------------------------------------
@@ -148,6 +158,23 @@ def _resolve(spec: dict, node):
 def _clean_comment(text: str) -> str:
     """One-line, quote-free text safe for generated comments/docstrings."""
     return re.sub(r"\s+", " ", text.replace('"', "'").replace("\\", "/")).strip()
+
+
+def _json_schema(spec: dict, container):
+    """JSON schema node from a requestBody/response container, or None."""
+    if not isinstance(container, dict):
+        return None
+    content = container.get("content") or {}
+    if not isinstance(content, dict):
+        return None
+    for media in ("application/json", "*/*"):
+        entry = content.get(media)
+        if isinstance(entry, dict) and isinstance(entry.get("schema"), dict):
+            return entry["schema"]
+    for entry in content.values():
+        if isinstance(entry, dict) and isinstance(entry.get("schema"), dict):
+            return entry["schema"]
+    return None
 
 
 def collect_operations(spec: dict) -> list:
@@ -222,9 +249,19 @@ def collect_operations(spec: dict) -> list:
             body = op.get("requestBody")
             has_body = body is not None
             body_required = False
+            body_schema = None
             if has_body:
                 body = _resolve(spec, body)
                 body_required = isinstance(body, dict) and body.get("required") is True
+                body_schema = _json_schema(spec, body)
+            response_schema = None
+            responses = op.get("responses") or {}
+            for status in sorted(responses, key=str):
+                if str(status).startswith("2") or status == "default":
+                    response_schema = _json_schema(
+                        spec, _resolve(spec, responses[status]))
+                    if response_schema is not None:
+                        break
 
             operations.append(
                 Operation(
@@ -235,6 +272,8 @@ def collect_operations(spec: dict) -> list:
                     has_body=has_body,
                     body_required=body_required,
                     summary=_clean_comment(str(op.get("summary") or "")),
+                    body_schema=body_schema,
+                    response_schema=response_schema,
                 )
             )
     if not operations:
@@ -997,6 +1036,8 @@ pub enum Error {
     InvalidHeader(String),
     /// The JSON request body could not be encoded.
     BodyEncode(String),
+    /// The response could not be decoded into the typed model.
+    Decode(String),
     /// Non-2xx response; the body is kept raw.
     Api {
         /// HTTP status code.
@@ -1024,6 +1065,9 @@ impl fmt::Display for Error {
             Error::BodyEncode(message) => {
                 write!(f, "request body encode failed: {message}")
             }
+            Error::Decode(message) => {
+                write!(f, "response decode failed: {message}")
+            }
             Error::Api { status, body } => write!(f, "HTTP {status}: {body}"),
             Error::Http(error) => write!(f, "http transport error: {error}"),
         }
@@ -1045,8 +1089,9 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-/// Supplies auth headers per request. Signing itself is hand-written by
-/// the caller and never generated (CONV-RS-3.2).
+/// Supplies auth headers per request. Body signing, when the spec
+/// carries a complete structured `x-signing` descriptor, is generated
+/// in the `signing` module; otherwise it stays with the caller.
 pub type AuthHeaderHook = Arc<dyn Fn() -> Result<Vec<(String, String)>, Error> + Send + Sync>;
 
 /// Generated REST client (reqwest + serde_json). `base_url` is required
@@ -1208,29 +1253,1215 @@ def _toml_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def generate_rust_lib(spec: dict, spec_sha256: str, ws: bool = False) -> str:
-    operations = collect_operations(spec)
+# --------------------------------------------------------------------------
+# Rust typed payload models (serde) from OpenAPI/AsyncAPI schemas
+#
+# Every components/schemas entry becomes a Rust type; inline schemas
+# (operation bodies/responses, WS channel payloads, nested properties)
+# become named types too. Unknown enum values are preserved
+# (Known(..) / Unknown(..)), unknown object fields land in a flattened
+# `extra` map, and oneOf/anyOf unions are score-dispatched so
+# overlapping variants (e.g. Hyperliquid /info responses, all-optional
+# objects) decode to the best-matching variant, falling back to
+# Unknown(serde_json::Value) -- never a decode crash. Raw Value is
+# used only where the spec carries no schema at all.
+# --------------------------------------------------------------------------
+
+def rust_type_name(identifier: str) -> str:
+    name = "".join(w[:1].upper() + w[1:] for w in _words(str(identifier)))
+    if not name:
+        name = "Schema"
+    if name[0].isdigit():
+        name = "Schema" + name
+    if name in _RUST_KEYWORDS:
+        name += "Type"
+    return name
+
+
+def _rust_field_name(wire_name: str, taken: set) -> str:
+    name = "_".join(w.lower() for w in _words(wire_name))
+    if not name:
+        name = "field"
+    if name[0].isdigit():
+        name = "field_" + name
+    if name in _RUST_KEYWORDS or name == "extra":
+        name += "_"
+    if name in taken:
+        # e.g. wire "t" and "T", or "a" and "A": keep both, distinctly.
+        suffix = "_upper" if wire_name[:1].isupper() else "_2"
+        candidate = name + suffix
+        counter = 2
+        while candidate in taken:
+            counter += 1
+            candidate = f"{name}_{counter}"
+        name = candidate
+    taken.add(name)
+    return name
+
+
+def _rust_variant_name(value, taken: set) -> str:
+    name = rust_type_name(str(value))
+    if name in ("Known", "Unknown"):
+        name += "Value"
+    candidate = name
+    counter = 2
+    while candidate in taken:
+        candidate = f"{name}{counter}"
+        counter += 1
+    taken.add(candidate)
+    return candidate
+
+
+def _is_nullable(schema) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    if schema.get("nullable") is True:
+        return True
+    json_type = schema.get("type")
+    return isinstance(json_type, list) and "null" in json_type
+
+
+def _merged_object_schema(spec: dict, schema: dict):
+    """Merge allOf object parts into one object schema, or None."""
+    properties: dict = {}
+    required: list = []
+    additional = None
+    for part in schema.get("allOf") or []:
+        part = _resolve(spec, part)
+        if not isinstance(part, dict):
+            return None
+        if "allOf" in part:
+            part = _merged_object_schema(spec, part)
+            if part is None:
+                return None
+        if part.get("type") not in (None, "object") and "properties" not in part:
+            return None
+        for key, value in (part.get("properties") or {}).items():
+            properties[key] = value
+        for key in part.get("required") or []:
+            if key not in required:
+                required.append(key)
+        if isinstance(part.get("additionalProperties"), dict):
+            additional = part["additionalProperties"]
+    merged = {"type": "object", "properties": properties, "required": required}
+    if additional is not None:
+        merged["additionalProperties"] = additional
+    return merged
+
+
+@dataclass
+class _ModelDef:
+    name: str
+    schema: dict
+    kind: str = ""  # struct | enum | union | alias
+    fields: list = field(default_factory=list)  # (wire, rust, type, attrs)
+    variants: list = field(default_factory=list)  # (variant, type, schema)
+    enum_values: list = field(default_factory=list)
+    alias_target: str = ""
+    expanded: bool = False
+
+
+class RustModels:
+    """Registry + renderer for one spec's typed payload models."""
+
+    def __init__(self, spec: dict):
+        self.spec = spec
+        self.defs: dict[str, _ModelDef] = {}
+        self.order: list[str] = []
+        self._ref_names: dict[str, str] = {}
+
+    # -- registration ---------------------------------------------------
+    def _claim(self, hint: str, schema: dict) -> str:
+        base = rust_type_name(hint)
+        name = base
+        counter = 2
+        while name in self.defs and self.defs[name].schema is not schema:
+            name = f"{base}{counter}"
+            counter += 1
+        if name not in self.defs:
+            self.defs[name] = _ModelDef(name=name, schema=schema)
+            self.order.append(name)
+        return name
+
+    def register_components(self) -> None:
+        schemas = ((self.spec.get("components") or {}).get("schemas") or {})
+        for schema_name, schema in schemas.items():
+            if isinstance(schema, dict):
+                name = self._claim(schema_name, schema)
+                self._ref_names[schema_name] = name
+
+    def register_named(self, hint: str, schema) -> str:
+        """Register an inline schema under a hint name; return type name."""
+        if not isinstance(schema, dict) or not schema:
+            return "serde_json::Value"
+        if "$ref" in schema:
+            return self.type_expr(schema, hint)
+        return self._claim(hint, schema)
+
+    def type_expr(self, schema, hint: str) -> str:
+        """Rust type for a schema node, registering inline types."""
+        if not isinstance(schema, dict) or not schema:
+            return "serde_json::Value"
+        if "$ref" in schema:
+            ref = str(schema["$ref"])
+            schema_name = ref.rsplit("/", 1)[-1].replace("~1", "/") \
+                .replace("~0", "~")
+            if schema_name not in self._ref_names:
+                target = _resolve(self.spec, schema)
+                if isinstance(target, dict):
+                    self._ref_names[schema_name] = self._claim(
+                        schema_name, target)
+                else:
+                    return "serde_json::Value"
+            return self._ref_names[schema_name]
+        if _is_nullable(schema):
+            inner = {k: v for k, v in schema.items() if k != "nullable"}
+            if isinstance(inner.get("type"), list):
+                non_null = [t for t in inner["type"] if t != "null"]
+                if len(non_null) == 1:
+                    inner = dict(inner, type=non_null[0])
+                else:
+                    inner = dict(inner)
+                    del inner["type"]
+            inner_t = self.type_expr(inner, hint)
+            if inner_t.startswith("Option<"):
+                return inner_t
+            return f"Option<{inner_t}>"
+        if "enum" in schema or "const" in schema:
+            return self._claim(hint, schema)
+        if "oneOf" in schema or "anyOf" in schema:
+            return self._claim(hint, schema)
+        if "allOf" in schema:
+            if _merged_object_schema(self.spec, schema) is not None:
+                return self._claim(hint, schema)
+            parts = schema.get("allOf") or []
+            if len(parts) == 1:
+                return self.type_expr(parts[0], hint)
+            return "serde_json::Value"
+        json_type = schema.get("type")
+        if isinstance(json_type, list):
+            non_null = [t for t in json_type if t != "null"]
+            if len(non_null) == 1:
+                return self.type_expr(dict(schema, type=non_null[0]), hint)
+            return "serde_json::Value"
+        if json_type == "string":
+            return "String"
+        if json_type == "integer":
+            return _RUST_INT.get(str(schema.get("format", "")), "i64")
+        if json_type == "number":
+            return "f32" if schema.get("format") == "float" else "f64"
+        if json_type == "boolean":
+            return "bool"
+        if json_type == "array":
+            prefix = schema.get("prefixItems")
+            if isinstance(prefix, list) and prefix and "items" not in schema:
+                parts = [
+                    self.type_expr(item, f"{hint}Item{index}")
+                    for index, item in enumerate(prefix)
+                ]
+                return "(" + ", ".join(parts) + ")"
+            item_t = self.type_expr(schema.get("items") or {}, f"{hint}Item")
+            return f"Vec<{item_t}>"
+        if json_type == "object" or "properties" in schema:
+            return self._claim(hint, schema)
+        return "serde_json::Value"
+
+    # -- expansion ------------------------------------------------------
+    def expand_all(self) -> None:
+        index = 0
+        while index < len(self.order):
+            definition = self.defs[self.order[index]]
+            index += 1
+            if not definition.expanded:
+                definition.expanded = True
+                self._expand(definition)
+        self._box_recursive_fields()
+
+    def _expand(self, definition: _ModelDef) -> None:
+        schema = definition.schema
+        name = definition.name
+        if "enum" in schema or "const" in schema:
+            values = schema.get("enum")
+            if values is None:
+                values = [schema.get("const")]
+            if values and all(isinstance(v, str) for v in values):
+                definition.kind = "enum"
+                definition.enum_values = list(values)
+            else:
+                # Non-string enums: raw passthrough, unknown preserved.
+                definition.kind = "alias"
+                definition.alias_target = "serde_json::Value"
+            return
+        if "oneOf" in schema or "anyOf" in schema:
+            definition.kind = "union"
+            taken: set = set()
+            variants = schema.get("oneOf") or schema.get("anyOf") or []
+            for index, variant in enumerate(variants):
+                if isinstance(variant, dict) and "$ref" in variant:
+                    type_t = self.type_expr(variant, f"{name}Variant{index}")
+                    variant_name = _rust_variant_name(type_t, taken)
+                else:
+                    hint = f"{name}Variant{index}"
+                    type_t = self.type_expr(variant, hint)
+                    if type_t == "serde_json::Value":
+                        type_t = self._claim(hint, variant) \
+                            if isinstance(variant, dict) and variant \
+                            else type_t
+                    variant_name = _rust_variant_name(
+                        type_t.split("<")[0].rsplit("::", 1)[-1], taken)
+                definition.variants.append((variant_name, type_t, variant))
+            return
+        if "allOf" in schema:
+            merged = _merged_object_schema(self.spec, schema)
+            if merged is not None:
+                schema = merged
+            else:
+                definition.kind = "alias"
+                definition.alias_target = "serde_json::Value"
+                return
+        json_type = schema.get("type")
+        if json_type == "object" or "properties" in schema:
+            properties = schema.get("properties") or {}
+            additional = schema.get("additionalProperties")
+            if not properties and isinstance(additional, dict) and additional:
+                definition.kind = "alias"
+                value_t = self.type_expr(additional, f"{name}Value")
+                definition.alias_target = f"BTreeMap<String, {value_t}>"
+                return
+            definition.kind = "struct"
+            required = set(schema.get("required") or [])
+            taken = set()
+            for wire, prop_schema in properties.items():
+                rust_name = _rust_field_name(str(wire), taken)
+                hint = name + rust_type_name(str(wire))
+                type_t = self.type_expr(prop_schema, hint)
+                attrs = []
+                if rust_name != wire:
+                    attrs.append(f'rename = {_toml_string(str(wire))}')
+                if wire not in required:
+                    if not type_t.startswith("Option<"):
+                        type_t = f"Option<{type_t}>"
+                    attrs.extend([
+                        "default",
+                        'skip_serializing_if = "Option::is_none"',
+                    ])
+                elif _is_nullable(prop_schema) and \
+                        not type_t.startswith("Option<"):
+                    type_t = f"Option<{type_t}>"
+                    attrs.append("default")
+                definition.fields.append((str(wire), rust_name, type_t, attrs))
+            return
+        # Array / primitive / free-form component schema: type alias.
+        definition.kind = "alias"
+        if schema:
+            definition.alias_target = self.type_expr(
+                {k: v for k, v in schema.items()
+                 if k not in ("description", "example", "examples")},
+                f"{name}Inner")
+            if definition.alias_target == name:
+                definition.alias_target = "serde_json::Value"
+        else:
+            definition.alias_target = "serde_json::Value"
+
+    def _box_recursive_fields(self) -> None:
+        structs = {n: d for n, d in self.defs.items() if d.kind == "struct"}
+
+        def direct_target(type_t: str):
+            inner = type_t
+            if inner.startswith("Option<") and inner.endswith(">"):
+                inner = inner[len("Option<"):-1]
+            return inner if inner in structs else None
+
+        edges = {
+            n: {t for _w, _r, type_t, _a in d.fields
+                if (t := direct_target(type_t)) is not None}
+            for n, d in structs.items()
+        }
+
+        def reaches(start: str, goal: str) -> bool:
+            seen, stack = set(), [start]
+            while stack:
+                node = stack.pop()
+                if node == goal:
+                    return True
+                if node not in seen:
+                    seen.add(node)
+                    stack.extend(edges.get(node, ()))
+            return False
+
+        for name, definition in structs.items():
+            new_fields = []
+            for wire, rust_name, type_t, attrs in definition.fields:
+                target = direct_target(type_t)
+                if target is not None and reaches(target, name):
+                    if type_t.startswith("Option<"):
+                        type_t = f"Option<Box<{target}>>"
+                    else:
+                        type_t = f"Box<{target}>"
+                new_fields.append((wire, rust_name, type_t, attrs))
+            definition.fields = new_fields
+
+    def _defaultable(self) -> set:
+        defaultable: set = set()
+        changed = True
+        while changed:
+            changed = False
+            for name in self.order:
+                if name in defaultable:
+                    continue
+                definition = self.defs[name]
+                if definition.kind in ("enum", "union"):
+                    defaultable.add(name)
+                    changed = True
+                elif definition.kind == "struct" and all(
+                        self._type_defaultable(type_t, defaultable)
+                        for _w, _r, type_t, _a in definition.fields):
+                    defaultable.add(name)
+                    changed = True
+                elif definition.kind == "alias" and self._type_defaultable(
+                        definition.alias_target, defaultable):
+                    defaultable.add(name)
+                    changed = True
+        return defaultable
+
+    @staticmethod
+    def _type_defaultable(type_t: str, defaultable: set) -> bool:
+        if type_t.startswith(("Option<", "Vec<", "BTreeMap<")):
+            return True
+        if type_t in ("String", "bool", "serde_json::Value",
+                      "i8", "i16", "i32", "i64", "u8", "u16", "u32",
+                      "u64", "f32", "f64"):
+            return True
+        if type_t.startswith("Box<") and type_t.endswith(">"):
+            return type_t[4:-1] in defaultable
+        if type_t.startswith("("):
+            return True
+        return type_t in defaultable
+
+    # -- scoring (union dispatch) ---------------------------------------
+    def _score_lines(self, schema, var: str, indent: str, depth: int,
+                     seen: frozenset, counter: list) -> list:
+        lines: list = []
+        if depth > 3 or not isinstance(schema, dict) or not schema:
+            return lines
+        if "$ref" in schema:
+            ref = str(schema["$ref"])
+            if ref in seen:
+                return lines
+            return self._score_lines(
+                _resolve(self.spec, schema), var, indent, depth,
+                seen | {ref}, counter)
+        if "oneOf" in schema or "anyOf" in schema:
+            variants = schema.get("oneOf") or schema.get("anyOf") or []
+            counter[0] += 1
+            best = f"best_{counter[0]}"
+            lines.append(f"{indent}let mut {best} = i64::MIN;")
+            for variant in variants:
+                nested = self._score_lines(
+                    variant, var, indent + "    ", depth + 1, seen, counter)
+                lines.append(f"{indent}{{")
+                if nested:
+                    lines.append(f"{indent}    let mut score = 0_i64;")
+                    lines.extend(nested)
+                    lines.append(f"{indent}    {best} = {best}.max(score);")
+                else:
+                    lines.append(f"{indent}    {best} = {best}.max(0);")
+                lines.append(f"{indent}}}")
+            lines.append(f"{indent}score += {best}.max(-1000);")
+            return lines
+        if "allOf" in schema:
+            merged = _merged_object_schema(self.spec, schema)
+            if merged is not None:
+                return self._score_lines(
+                    merged, var, indent, depth, seen, counter)
+            return lines
+        if "enum" in schema or "const" in schema:
+            values = schema.get("enum") or [schema.get("const")]
+            if all(isinstance(v, str) for v in values):
+                joined = " | ".join(_toml_string(v) for v in values)
+                lines.append(
+                    f"{indent}match {var}.as_str() {{")
+                arm = f"{indent}    Some({joined}) => score += 50,"
+                if len(arm) <= 100:
+                    lines.append(arm)
+                else:
+                    lines.append(f"{indent}    Some({joined}) => {{")
+                    lines.append(f"{indent}        score += 50")
+                    lines.append(f"{indent}    }}")
+                lines.append(f"{indent}    Some(_) => score -= 50,")
+                lines.append(f"{indent}    None => score -= 1000,")
+                lines.append(f"{indent}}}")
+            return lines
+        json_type = schema.get("type")
+        if isinstance(json_type, list):
+            non_null = [t for t in json_type if t != "null"]
+            if len(non_null) == 1:
+                return self._score_lines(
+                    dict(schema, type=non_null[0]), var, indent, depth,
+                    seen, counter)
+            return lines
+        if json_type == "object" or "properties" in schema:
+            properties = schema.get("properties") or {}
+            required = schema.get("required") or []
+            counter[0] += 1
+            obj = f"obj_{counter[0]}"
+            if not properties and not required:
+                return [
+                    f"{indent}if {var}.is_object() {{",
+                    f"{indent}    score += 5;",
+                    f"{indent}}} else {{",
+                    f"{indent}    score -= 1000;",
+                    f"{indent}}}",
+                ]
+            lines.append(f"{indent}if let Some({obj}) = {var}.as_object() {{")
+            inner = indent + "    "
+            for wire in properties:
+                lines.append(
+                    f"{inner}if {obj}.contains_key({_toml_string(str(wire))}) {{")
+                lines.append(f"{inner}    score += 10;")
+                lines.append(f"{inner}}}")
+            for wire in required:
+                lines.append(
+                    f"{inner}if !{obj}.contains_key({_toml_string(str(wire))}) {{")
+                lines.append(f"{inner}    score -= 50;")
+                lines.append(f"{inner}}}")
+            for wire, prop_schema in properties.items():
+                nested = self._prop_score_lines(
+                    str(wire), prop_schema, obj, inner, depth, seen, counter)
+                lines.extend(nested)
+            lines.append(f"{indent}}} else {{")
+            lines.append(f"{indent}    score -= 1000;")
+            lines.append(f"{indent}}}")
+            return lines
+        if json_type == "array":
+            counter[0] += 1
+            arr = f"arr_{counter[0]}"
+            first = f"first_{counter[0]}"
+            lines.append(f"{indent}if let Some({arr}) = {var}.as_array() {{")
+            lines.append(f"{indent}    score += 5;")
+            item_schema = schema.get("items")
+            if isinstance(item_schema, dict) and item_schema:
+                nested = self._score_lines(
+                    item_schema, first, indent + "        ", depth + 1,
+                    seen, counter)
+                if nested:
+                    lines.append(
+                        f"{indent}    if let Some({first}) = {arr}.first() {{")
+                    lines.extend(nested)
+                    lines.append(f"{indent}    }}")
+            lines.append(f"{indent}}} else {{")
+            lines.append(f"{indent}    score -= 1000;")
+            lines.append(f"{indent}}}")
+            return lines
+        check = {"string": "is_string", "integer": "is_number",
+                 "number": "is_number", "boolean": "is_boolean"}.get(
+                     str(json_type))
+        if check:
+            lines.append(f"{indent}if {var}.{check}() {{")
+            lines.append(f"{indent}    score += 5;")
+            lines.append(f"{indent}}} else {{")
+            lines.append(f"{indent}    score -= 1000;")
+            lines.append(f"{indent}}}")
+        return lines
+
+    def _prop_score_lines(self, wire, prop_schema, obj, indent, depth,
+                          seen, counter) -> list:
+        if not isinstance(prop_schema, dict):
+            return []
+        resolved = _resolve(self.spec, prop_schema)
+        if not isinstance(resolved, dict):
+            return []
+        # Unpinned discriminator (type/channel/method declared but
+        # no enum/example in the spec, e.g. Hyperliquid
+        # SpotMetaAndAssetCtxsRequest.type): presence is weak
+        # evidence -- an unmodelled discriminator value must fall
+        # back to Unknown, not match the unpinned variant.
+        if wire in ("type", "channel", "method") and \
+                "enum" not in resolved and "const" not in resolved and \
+                not isinstance(resolved.get("example"), str):
+            return [
+                f"{indent}if {obj}.contains_key({_toml_string(wire)}) {{",
+                f"{indent}    score -= 20;",
+                f"{indent}}}",
+            ]
+        # Discriminator example (type/channel/method): spec-pinned value.
+        example = resolved.get("example")
+        if wire in ("type", "channel", "method") and \
+                isinstance(example, str) and "enum" not in resolved:
+            counter[0] += 1
+            val = f"val_{counter[0]}"
+            return [
+                f"{indent}if let Some({val}) = {obj}.get({_toml_string(wire)}) {{",
+                f"{indent}    match {val}.as_str() {{",
+                f"{indent}        Some({_toml_string(example)}) => score += 100,",
+                f"{indent}        Some(_) => score -= 100,",
+                f"{indent}        None => score -= 1000,",
+                f"{indent}    }}",
+                f"{indent}}}",
+            ]
+        # Recurse only where it discriminates: enum/union properties
+        # and discriminator-carrying containers (action/response/
+        # data/delta). Other structured properties already scored
+        # by presence; expanding them all bloats the generated crate
+        # (every union variant re-scoring its full nested schema).
+        if any(k in resolved for k in ("enum", "const", "oneOf", "anyOf")) \
+                or wire in ("action", "response", "data", "delta"):
+            counter[0] += 1
+            val = f"val_{counter[0]}"
+            nested = self._score_lines(
+                prop_schema, val, indent + "    ", depth + 1, seen, counter)
+            if not nested:
+                return []
+            return [
+                f"{indent}if let Some({val}) = {obj}.get({_toml_string(wire)}) {{",
+                *nested,
+                f"{indent}}}",
+            ]
+        return []
+
+    # -- rendering ------------------------------------------------------
+    def render(self, header_lines: list) -> str:
+        self.expand_all()
+        defaultable = self._defaultable()
+        body: list = []
+        if any(d.kind == "union" for d in self.defs.values()):
+            body.extend([
+                "fn decode_variant<T: serde::de::DeserializeOwned>(",
+                "    value: &serde_json::Value,",
+                ") -> Result<T, serde_json::Error> {",
+                "    serde_json::from_value(value.clone())",
+                "}",
+                "",
+            ])
+        for index, name in enumerate(self.order):
+            if index:
+                body.append("")
+            body.extend(self._render_def(self.defs[name], defaultable))
+        body_text = "\n".join(body)
+        lines = list(header_lines)
+        lines.append("")
+        if "BTreeMap<" in body_text:
+            lines.append("use std::collections::BTreeMap;")
+            lines.append("")
+        if "Serialize" in body_text or "Deserialize" in body_text:
+            lines.append("use serde::{Deserialize, Serialize};")
+            lines.append("")
+        lines.extend(body)
+        lines.append("")
+        return "\n".join(lines)
+
+    def _render_def(self, definition: _ModelDef, defaultable: set) -> list:
+        name = definition.name
+        if definition.kind == "alias":
+            target = definition.alias_target
+            if len(f"pub type {name} = {target};") <= 100:
+                return [f"pub type {name} = {target};"]
+            return [f"pub type {name} =", f"    {target};"]
+        if definition.kind == "enum":
+            return self._render_enum(definition)
+        if definition.kind == "union":
+            return self._render_union(definition)
+        derives = "Debug, Clone, PartialEq, Serialize, Deserialize"
+        if name in defaultable:
+            derives += ", Default"
+        lines = [
+            f"#[derive({derives})]",
+            f"pub struct {name} {{",
+        ]
+        for _wire, rust_name, type_t, attrs in definition.fields:
+            if attrs:
+                attr_line = f"    #[serde({', '.join(attrs)})]"
+                if len(attr_line) > 84:
+                    lines.append("    #[serde(")
+                    for index, attr in enumerate(attrs):
+                        comma = "," if index < len(attrs) - 1 else ""
+                        lines.append(f"        {attr}{comma}")
+                    lines.append("    )]")
+                else:
+                    lines.append(attr_line)
+            lines.append(f"    pub {rust_name}: {type_t},")
+        lines.extend([
+            "    /// Unknown fields, preserved verbatim.",
+            "    #[serde(flatten, default)]",
+            "    pub extra: BTreeMap<String, serde_json::Value>,",
+            "}",
+        ])
+        return lines
+
+    def _render_enum(self, definition: _ModelDef) -> list:
+        name = definition.name
+        known = f"{name}Known"
+        taken: set = set()
+        variants = [(_rust_variant_name(v, taken), v)
+                    for v in definition.enum_values]
+        lines = [
+            "/// Known values from the spec; unknown values are preserved.",
+            "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]",
+            "#[serde(untagged)]",
+            f"pub enum {name} {{",
+            f"    Known({known}),",
+            "    Unknown(String),",
+            "}",
+            "",
+            f"impl Default for {name} {{",
+            "    fn default() -> Self {",
+            *([f"        Self::Known({known}::default())"]
+              if len(f"        Self::Known({known}::default())") <= 100
+              else ["        Self::Known(",
+                    f"            {known}::default(),",
+                    "        )"]),
+            "    }",
+            "}",
+            "",
+            *([f"impl From<{known}> for {name} {{"]
+              if len(f"impl From<{known}> for {name} {{") <= 100
+              else [f"impl From<{known}>", f"    for {name}", "{"]),
+            *([f"    fn from(value: {known}) -> Self {{"]
+              if len(f"    fn from(value: {known}) -> Self {{") <= 100
+              else ["    fn from(",
+                    f"        value: {known},",
+                    "    ) -> Self {"]),
+            "        Self::Known(value)",
+            "    }",
+            "}",
+            "",
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]",
+            f"pub enum {known} {{",
+        ]
+        for index, (variant, wire) in enumerate(variants):
+            if index == 0:
+                lines.append("    #[default]")
+            if variant != wire:
+                lines.append(f"    #[serde(rename = {_toml_string(wire)})]")
+            lines.append(f"    {variant},")
+        lines.append("}")
+        return lines
+
+    def _render_union(self, definition: _ModelDef) -> list:
+        name = definition.name
+        lines = [
+            "/// One of the spec variants; unmatched payloads are preserved.",
+            "#[derive(Debug, Clone, PartialEq)]",
+            "#[allow(clippy::large_enum_variant)]",
+            f"pub enum {name} {{",
+        ]
+        for variant, type_t, _schema in definition.variants:
+            decl = f"    {variant}({type_t}),"
+            if len(decl) <= 100:
+                lines.append(decl)
+            else:
+                lines.append(f"    {variant}(")
+                lines.append(f"        {type_t},")
+                lines.append("    ),")
+        lines.extend([
+            "    Unknown(serde_json::Value),",
+            "}",
+            "",
+            f"impl Default for {name} {{",
+            "    fn default() -> Self {",
+            "        Self::Unknown(serde_json::Value::Null)",
+            "    }",
+            "}",
+            "",
+            f"impl Serialize for {name} {{",
+            "    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>",
+            "    where",
+            "        S: serde::Serializer,",
+            "    {",
+            "        match self {",
+        ])
+        for variant, _type_t, _schema in definition.variants:
+            arm = f"            Self::{variant}(value) => value.serialize(serializer),"
+            if len(arm) <= 100:
+                lines.append(arm)
+            else:
+                lines.append(f"            Self::{variant}(value) => {{")
+                lines.append("                value.serialize(serializer)")
+                lines.append("            }")
+        lines.extend([
+            "            Self::Unknown(value) => value.serialize(serializer),",
+            "        }",
+            "    }",
+            "}",
+            "",
+            f"impl<'de> Deserialize<'de> for {name} {{",
+            "    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>",
+            "    where",
+            "        D: serde::Deserializer<'de>,",
+            "    {",
+            "        let value = serde_json::Value::deserialize(deserializer)?;",
+            "        let mut candidates = [",
+        ])
+        for index, (variant, _type_t, schema) in enumerate(definition.variants):
+            score_fn = f"score_{rust_method_name(name)}_{index}"
+            tuple_line = f"            ({score_fn}(&value), {index}),"
+            if len(tuple_line) <= 72:
+                lines.append(tuple_line)
+            else:
+                lines.append("            (")
+                lines.append(f"                {score_fn}(&value),")
+                lines.append(f"                {index},")
+                lines.append("            ),")
+            _ = variant, schema
+        lines.extend([
+            "        ];",
+            "        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));",
+            "        for (score, index) in candidates {",
+            "            if score <= 0 {",
+            "                continue;",
+            "            }",
+            "            let result = match index {",
+        ])
+        for index, (variant, _type_t, _schema) in enumerate(definition.variants):
+            arm = (f"                {index} => decode_variant(&value)"
+                   f".map(Self::{variant}),")
+            if len(arm) <= 100:
+                lines.append(arm)
+            elif len(arm) <= 105:
+                lines.append(f"                {index} => {{")
+                lines.append(
+                    f"                    decode_variant(&value)"
+                    f".map(Self::{variant})")
+                lines.append("                }")
+            else:
+                lines.append(
+                    f"                {index} => decode_variant(&value)")
+                lines.append(f"                    .map(Self::{variant}),")
+        lines.extend([
+            '                _ => Err(serde::de::Error::custom('
+            '"unknown variant index")),',
+            "            };",
+            "            if let Ok(decoded) = result {",
+            "                return Ok(decoded);",
+            "            }",
+            "        }",
+            "        Ok(Self::Unknown(value))",
+            "    }",
+            "}",
+        ])
+        for index, (_variant, _type_t, schema) in enumerate(definition.variants):
+            score_fn = f"score_{rust_method_name(name)}_{index}"
+            lines.append("")
+            signature = f"fn {score_fn}(value: &serde_json::Value) -> i64 {{"
+            if len(signature) <= 100:
+                lines.append(signature)
+            else:
+                lines.append(f"fn {score_fn}(")
+                lines.append("    value: &serde_json::Value,")
+                lines.append(") -> i64 {")
+            counter = [0]
+            score_lines = self._score_lines(
+                schema, "value", "    ", 0, frozenset(), counter)
+            if score_lines:
+                lines.append("    let mut score = 0_i64;")
+                lines.extend(score_lines)
+                lines.append("    score")
+            else:
+                lines.append("    let _ = value;")
+                lines.append("    0")
+            lines.append("}")
+        return lines
+
+
+def _models_header(spec: dict, spec_sha256: str, module: str) -> list:
     title = _clean_comment(str(spec["info"].get("title", "API")))
-    if ws:
-        doc_lines = [
-            "//! Generated REST + WebSocket client: one async method per",
-            "//! REST `operationId`, WebSocket client in [`ws`].",
-            "//!",
-            "//! Responses and WS events are raw JSON passthrough",
-            "//! (`serde_json::Value`): unknown fields and enum values",
-            "//! never crash decode. Signing and auth-token lifecycle",
-            "//! are NOT generated; the REST client exposes an auth",
-            "//! header hook only.",
-        ]
+    return [
+        f"// Code generated by guilder converter {CONVERTER_VERSION}. DO NOT EDIT.",
+        f"// Source spec: {title} {spec['info']['version']} (sha256 {spec_sha256})",
+        "// Regenerate from the spec; hand edits will be overwritten.",
+        "",
+        f"//! Typed payload models (`{module}`) generated from the spec",
+        "//! schemas: serde structs/enums for every modelled payload.",
+        "//! Unknown enum values and unknown fields are preserved;",
+        "//! unmatched union payloads decode as `Unknown(Value)`.",
+    ]
+
+
+# --------------------------------------------------------------------------
+# Signing generation from a structured x-signing descriptor
+#
+# Known scheme: hyperliquid-eip712-msgpack-phantom-agent. The spec's
+# info.x-signing must describe it completely (domain, agent sources,
+# msgpack action hash); a --signing-descriptor overlay file carrying
+# the same mapping may supply it when the upstream spec's x-signing is
+# absent/incomplete. Incomplete or unknown descriptors fail closed
+# when explicitly supplied, and generate nothing when merely present
+# but incomplete in the spec (never invented from prose).
+# --------------------------------------------------------------------------
+
+SIGNING_SCHEME = "hyperliquid-eip712-msgpack-phantom-agent"
+
+
+def _validate_signing_descriptor(descriptor) -> dict:
+    if not isinstance(descriptor, dict):
+        raise SpecError("x-signing descriptor is not a mapping")
+    scheme = descriptor.get("scheme")
+    if scheme != SIGNING_SCHEME:
+        raise SpecError(
+            f"unsupported x-signing scheme {scheme!r}; "
+            f"known scheme: {SIGNING_SCHEME}")
+    domain = descriptor.get("domain") or {}
+    agent = descriptor.get("agent") or {}
+    action_hash = descriptor.get("action_hash") or {}
+    required = {
+        "domain.name": domain.get("name"),
+        "domain.version": domain.get("version"),
+        "domain.chain_id": domain.get("chain_id"),
+        "domain.verifying_contract": domain.get("verifying_contract"),
+        "agent.type": agent.get("type"),
+        "agent.source_mainnet": agent.get("source_mainnet"),
+        "agent.source_testnet": agent.get("source_testnet"),
+        "action_hash.serialization": action_hash.get("serialization"),
+        "action_hash.hash": action_hash.get("hash"),
+    }
+    missing = [key for key, value in required.items()
+               if value is None or value == ""]
+    if missing:
+        raise SpecError(
+            "x-signing descriptor incomplete, missing: " + ", ".join(missing))
+    if agent.get("type") != "Agent(string source,bytes32 connectionId)":
+        raise SpecError(
+            f"unsupported x-signing agent.type {agent.get('type')!r}")
+    if action_hash.get("serialization") != "msgpack":
+        raise SpecError("x-signing action_hash.serialization must be msgpack")
+    if action_hash.get("hash") != "keccak256":
+        raise SpecError("x-signing action_hash.hash must be keccak256")
+    if not isinstance(domain.get("chain_id"), int):
+        raise SpecError("x-signing domain.chain_id must be an integer")
+    contract = str(domain.get("verifying_contract"))
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", contract):
+        raise SpecError(
+            "x-signing domain.verifying_contract must be a 42-char hex address")
+    return descriptor
+
+
+def signing_descriptor_from_spec(spec: dict):
+    """Complete structured x-signing from the spec, or None.
+
+    Present-but-incomplete x-signing (e.g. Hyperliquid's current
+    SLH-DSA-only stub) returns None: no signing code is generated and
+    nothing is invented from prose.
+    """
+    descriptor = (spec.get("info") or {}).get("x-signing")
+    if not isinstance(descriptor, dict):
+        return None
+    try:
+        return _validate_signing_descriptor(descriptor)
+    except SpecError:
+        return None
+
+
+def load_signing_descriptor(raw: bytes) -> dict:
+    try:
+        descriptor = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise SpecError(f"signing descriptor is not valid YAML: {exc}") from exc
+    if isinstance(descriptor, dict) and "x-signing" in descriptor:
+        descriptor = descriptor["x-signing"]
+    return _validate_signing_descriptor(descriptor)
+
+
+def generate_rust_signing(spec: dict, spec_sha256: str,
+                          descriptor: dict) -> str:
+    domain = descriptor["domain"]
+    agent = descriptor["agent"]
+    title = _clean_comment(str(spec["info"].get("title", "API")))
+    lines = [
+        f"// Code generated by guilder converter {CONVERTER_VERSION}. DO NOT EDIT.",
+        f"// Source spec: {title} {spec['info']['version']} (sha256 {spec_sha256})",
+        "// Regenerate from the spec; hand edits will be overwritten.",
+        "",
+        "//! Generated L1 action signing from the structured `x-signing`",
+        "//! descriptor: msgpack action hash + EIP-712 phantom-agent",
+        "//! (`Agent(string source,bytes32 connectionId)`) secp256k1",
+        "//! signing. Field order in the action is load-bearing for",
+        "//! msgpack: serialize typed actions in spec field order",
+        "//! (serde_json `preserve_order` is enabled for `Value`).",
+        "",
+        "use std::fmt;",
+        "",
+        "use k256::ecdsa::SigningKey;",
+        "use sha3::{Digest, Keccak256};",
+        "",
+        "/// x-signing scheme this module was generated from.",
+        f"pub const SIGNING_SCHEME: &str = {_toml_string(SIGNING_SCHEME)};",
+        "/// EIP-712 domain name from the descriptor.",
+        f"pub const DOMAIN_NAME: &str = {_toml_string(str(domain['name']))};",
+        "/// EIP-712 domain version from the descriptor.",
+        f"pub const DOMAIN_VERSION: &str = {_toml_string(str(domain['version']))};",
+        "/// EIP-712 domain chain id from the descriptor.",
+        f"pub const DOMAIN_CHAIN_ID: u64 = {int(domain['chain_id'])};",
+        "/// EIP-712 verifying contract from the descriptor.",
+        "pub const DOMAIN_VERIFYING_CONTRACT: &str = "
+        f"{_toml_string(str(domain['verifying_contract']))};",
+        "",
+        "/// Network selecting the phantom-agent `source` string.",
+        "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+        "pub enum Network {",
+        "    Mainnet,",
+        "    Testnet,",
+        "}",
+        "",
+        "impl Network {",
+        "    /// Phantom-agent source for this network (descriptor).",
+        "    pub fn source(self) -> &'static str {",
+        "        match self {",
+        f"            Network::Mainnet => {_toml_string(str(agent['source_mainnet']))},",
+        f"            Network::Testnet => {_toml_string(str(agent['source_testnet']))},",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "/// ECDSA signature in wire form (`r`/`s` 0x-hex, `v` 27 or 28).",
+        "#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]",
+        "pub struct Signature {",
+        "    pub r: String,",
+        "    pub s: String,",
+        "    pub v: u8,",
+        "}",
+        "",
+        "/// Signing failures; no key material is ever included.",
+        "#[derive(Debug)]",
+        "pub enum SigningError {",
+        "    Msgpack(String),",
+        "    InvalidVaultAddress(String),",
+        "    InvalidPrivateKey,",
+        "    Sign(String),",
+        "}",
+        "",
+        "impl fmt::Display for SigningError {",
+        "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {",
+        "        match self {",
+        "            SigningError::Msgpack(message) => {",
+        '                write!(f, "msgpack encode failed: {message}")',
+        "            }",
+        "            SigningError::InvalidVaultAddress(address) => {",
+        '                write!(f, "invalid vault address: {address}")',
+        "            }",
+        "            SigningError::InvalidPrivateKey => {",
+        '                write!(f, "invalid private key")',
+        "            }",
+        "            SigningError::Sign(message) => {",
+        '                write!(f, "signing failed: {message}")',
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "impl std::error::Error for SigningError {}",
+        "",
+        "fn keccak256(data: &[u8]) -> [u8; 32] {",
+        "    Keccak256::digest(data).into()",
+        "}",
+        "",
+        "fn hex_encode(bytes: &[u8]) -> String {",
+        "    let mut out = String::with_capacity(bytes.len() * 2);",
+        "    for byte in bytes {",
+        '        out.push_str(&format!("{byte:02x}"));',
+        "    }",
+        "    out",
+        "}",
+        "",
+        "fn hex_decode(text: &str) -> Option<Vec<u8>> {",
+        '    let text = text.strip_prefix("0x").unwrap_or(text);',
+        "    if !text.len().is_multiple_of(2) {",
+        "        return None;",
+        "    }",
+        "    let mut out = Vec::with_capacity(text.len() / 2);",
+        "    let bytes = text.as_bytes();",
+        "    let mut index = 0;",
+        "    while index < bytes.len() {",
+        "        let high = char::from(bytes[index]).to_digit(16)?;",
+        "        let low = char::from(bytes[index + 1]).to_digit(16)?;",
+        "        out.push(((high << 4) | low) as u8);",
+        "        index += 2;",
+        "    }",
+        "    Some(out)",
+        "}",
+        "",
+        "/// Msgpack-encode an action, preserving field order. Typed",
+        "/// structs encode as maps in declaration (spec) order;",
+        "/// `serde_json::Value` maps keep insertion order.",
+        "pub fn action_msgpack<T: serde::Serialize>(action: &T) "
+        "-> Result<Vec<u8>, SigningError> {",
+        "    rmp_serde::to_vec_named(action)"
+        ".map_err(|error| SigningError::Msgpack(error.to_string()))",
+        "}",
+        "",
+        "/// EIP-712 digest for an L1 action: keccak256 over",
+        "/// msgpack(action) || nonce u64 BE || vault flag/address",
+        "/// (|| 0x00 || expires_after u64 BE when set) is the agent",
+        "/// `connectionId`; the digest is the EIP-712 hash of",
+        "/// `Agent(source, connectionId)` under the descriptor domain.",
+        "pub fn eip712_digest(",
+        "    action_msgpack: &[u8],",
+        "    nonce: u64,",
+        "    vault_address: Option<&str>,",
+        "    expires_after: Option<u64>,",
+        "    source: &str,",
+        ") -> Result<[u8; 32], SigningError> {",
+        "    let mut data = action_msgpack.to_vec();",
+        "    data.extend_from_slice(&nonce.to_be_bytes());",
+        "    match vault_address {",
+        "        None => data.push(0_u8),",
+        "        Some(address) => {",
+        "            data.push(1_u8);",
+        "            let address = address.to_lowercase();",
+        "            let bytes = hex_decode(&address)",
+        "                .filter(|bytes| bytes.len() == 20)",
+        "                .ok_or_else(|| "
+        "SigningError::InvalidVaultAddress(address.clone()))?;",
+        "            data.extend_from_slice(&bytes);",
+        "        }",
+        "    }",
+        "    if let Some(expires_after) = expires_after {",
+        "        data.push(0_u8);",
+        "        data.extend_from_slice(&expires_after.to_be_bytes());",
+        "    }",
+        "    let connection_id = keccak256(&data);",
+        "    let agent_type_hash = "
+        'keccak256(b"Agent(string source,bytes32 connectionId)");',
+        "    let source_hash = keccak256(source.as_bytes());",
+        "    let mut struct_data = [0_u8; 96];",
+        "    struct_data[..32].copy_from_slice(&agent_type_hash);",
+        "    struct_data[32..64].copy_from_slice(&source_hash);",
+        "    struct_data[64..96].copy_from_slice(&connection_id);",
+        "    let struct_hash = keccak256(&struct_data);",
+        "    let domain_separator = domain_separator();",
+        "    let mut final_data = Vec::with_capacity(66);",
+        '    final_data.extend_from_slice(b"\\x19\\x01");',
+        "    final_data.extend_from_slice(&domain_separator);",
+        "    final_data.extend_from_slice(&struct_hash);",
+        "    Ok(keccak256(&final_data))",
+        "}",
+        "",
+        "fn domain_separator() -> [u8; 32] {",
+        "    let type_hash = keccak256(",
+        '        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",',
+        "    );",
+        "    let name_hash = keccak256(DOMAIN_NAME.as_bytes());",
+        "    let version_hash = keccak256(DOMAIN_VERSION.as_bytes());",
+        "    let mut chain_id = [0_u8; 32];",
+        "    chain_id[24..32].copy_from_slice(&DOMAIN_CHAIN_ID.to_be_bytes());",
+        "    let mut verifying_contract = [0_u8; 32];",
+        "    if let Some(bytes) = hex_decode(DOMAIN_VERIFYING_CONTRACT) {",
+        "        if bytes.len() == 20 {",
+        "            verifying_contract[12..32].copy_from_slice(&bytes);",
+        "        }",
+        "    }",
+        "    let mut data = [0_u8; 160];",
+        "    data[..32].copy_from_slice(&type_hash);",
+        "    data[32..64].copy_from_slice(&name_hash);",
+        "    data[64..96].copy_from_slice(&version_hash);",
+        "    data[96..128].copy_from_slice(&chain_id);",
+        "    data[128..160].copy_from_slice(&verifying_contract);",
+        "    keccak256(&data)",
+        "}",
+        "",
+        "/// Sign an L1 action with a hex secp256k1 private key",
+        "/// (with or without `0x`). Deterministic RFC 6979 via k256.",
+        "pub fn sign_l1_action<T: serde::Serialize>(",
+        "    action: &T,",
+        "    nonce: u64,",
+        "    vault_address: Option<&str>,",
+        "    expires_after: Option<u64>,",
+        "    network: Network,",
+        "    private_key_hex: &str,",
+        ") -> Result<Signature, SigningError> {",
+        "    let msgpack = action_msgpack(action)?;",
+        "    let digest = eip712_digest(",
+        "        &msgpack,",
+        "        nonce,",
+        "        vault_address,",
+        "        expires_after,",
+        "        network.source(),",
+        "    )?;",
+        "    sign_digest(&digest, private_key_hex)",
+        "}",
+        "",
+        "/// Sign a precomputed EIP-712 digest with a hex private key.",
+        "pub fn sign_digest(digest: &[u8; 32], private_key_hex: &str) "
+        "-> Result<Signature, SigningError> {",
+        "    let key_bytes = hex_decode(private_key_hex)",
+        "        .filter(|bytes| bytes.len() == 32)",
+        "        .ok_or(SigningError::InvalidPrivateKey)?;",
+        "    let signing_key = SigningKey::from_bytes(key_bytes.as_slice().into())",
+        "        .map_err(|_| SigningError::InvalidPrivateKey)?;",
+        "    let (signature, recovery_id) = signing_key",
+        "        .sign_prehash_recoverable(digest)",
+        "        .map_err(|error| SigningError::Sign(error.to_string()))?;",
+        "    let bytes = signature.to_bytes();",
+        "    Ok(Signature {",
+        '        r: format!("0x{}", hex_encode(&bytes[..32])),',
+        '        s: format!("0x{}", hex_encode(&bytes[32..64])),',
+        "        v: 27 + recovery_id.to_byte(),",
+        "    })",
+        "}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+
+def _operation_models(spec: dict, operations: list) -> RustModels:
+    """Models registry pre-loaded with components + operation payloads."""
+    models = RustModels(spec)
+    models.register_components()
+    for op in operations:
+        base = rust_type_name(op.operation_id)
+        if op.body_schema is not None:
+            models.register_named(f"{base}Request", op.body_schema)
+        if op.response_schema is not None:
+            models.register_named(f"{base}Response", op.response_schema)
+    return models
+
+
+def _op_body_type(models: RustModels, op: Operation) -> str:
+    if op.body_schema is None:
+        return "serde_json::Value"
+    base = rust_type_name(op.operation_id)
+    return models.type_expr(op.body_schema, f"{base}Request")
+
+
+def _op_response_type(models: RustModels, op: Operation) -> str:
+    if op.response_schema is None:
+        return "serde_json::Value"
+    base = rust_type_name(op.operation_id)
+    return models.type_expr(op.response_schema, f"{base}Response")
+
+
+def generate_rust_lib(spec: dict, spec_sha256: str, ws: bool = False,
+                      signing: bool = False,
+                      models: RustModels = None) -> str:
+    operations = collect_operations(spec)
+    if models is None:
+        models = _operation_models(spec, operations)
+    title = _clean_comment(str(spec["info"].get("title", "API")))
+    doc_lines = [
+        "//! Generated REST" + (" + WebSocket" if ws else "") +
+        " client: one async method per",
+        "//! REST `operationId`" +
+        (", WebSocket client in [`ws`]." if ws else "."),
+        "//!",
+        "//! Payloads are typed serde models ([`models`]" +
+        (", [`ws_models`]" if ws else "") + ") wherever",
+        "//! the spec carries a schema; unknown enum values and fields",
+        "//! are preserved and never crash decode. Raw",
+        "//! `serde_json::Value` is used only where the spec has no",
+        "//! schema. " + ("Signing is generated in [`signing`] from the"
+                         if signing else
+                         "No complete structured `x-signing` descriptor"),
+    ]
+    if signing:
+        doc_lines.extend([
+            "//! structured `x-signing` descriptor; the REST client also",
+            "//! exposes an auth header hook.",
+        ])
     else:
-        doc_lines = [
-            "//! Generated REST client: one async method per `operationId`.",
-            "//!",
-            "//! Responses are raw JSON passthrough (`serde_json::Value`):",
-            "//! unknown fields and enum values never crash decode. Signing,",
-            "//! auth-token lifecycle and WebSocket are NOT generated; the",
-            "//! client exposes an auth header hook only.",
-        ]
+        doc_lines.extend([
+            "//! was present, so no signing is generated; the REST client",
+            "//! exposes an auth header hook only.",
+        ])
     lines = [
         f"// Code generated by guilder converter {CONVERTER_VERSION}. DO NOT EDIT.",
         f"// Source spec: {title} {spec['info']['version']} (sha256 {spec_sha256})",
@@ -1250,13 +2481,25 @@ def generate_rust_lib(spec: dict, spec_sha256: str, ws: bool = False) -> str:
         "/// Number of operations (methods) in this client.",
         f"pub const OPERATION_COUNT: usize = {len(operations)};",
         "",
+        "/// Typed payload models generated from the spec schemas.",
+        "pub mod models;",
     ]
     if ws:
         lines.extend([
+            "",
+            "/// Typed WebSocket payload models (AsyncAPI schemas).",
+            "pub mod ws_models;",
+            "",
             "/// Generated WebSocket client (AsyncAPI spec, CONV-RS-5.x).",
             "pub mod ws;",
-            "",
         ])
+    if signing:
+        lines.extend([
+            "",
+            "/// Generated signing from the structured `x-signing` descriptor.",
+            "pub mod signing;",
+        ])
+    lines.append("")
     lines.append(_RUST_RUNTIME.rstrip("\n"))
     if any(op.params for op in operations):
         lines.append("")
@@ -1269,23 +2512,31 @@ def generate_rust_lib(spec: dict, spec_sha256: str, ws: bool = False) -> str:
     for index, op in enumerate(operations):
         if index:
             lines.append("")
-        lines.extend(_rust_method(spec, op))
+        lines.extend(_rust_method(spec, op, models))
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
 
 
-def _rust_method(spec: dict, op: Operation) -> list:
+def _rust_method(spec: dict, op: Operation, models: RustModels = None) -> list:
+    if models is None:
+        models = _operation_models(spec, [op])
     args = ["&self"]
     for param in op.params:
         rust_t = rust_type(spec, param.schema)
         if not param.required:
             rust_t = f"Option<{rust_t}>"
         args.append(f"{rust_param_name(param.name)}: {rust_t}")
+    body_t = None
     if op.has_body:
-        body_t = "serde_json::Value" if op.body_required \
-            else "Option<serde_json::Value>"
+        inner_t = _op_body_type(models, op)
+        if inner_t != "serde_json::Value":
+            inner_t = f"models::{inner_t}"
+        body_t = inner_t if op.body_required else f"Option<{inner_t}>"
         args.append(f"body: {body_t}")
+    response_t = _op_response_type(models, op)
+    if response_t != "serde_json::Value":
+        response_t = f"models::{response_t}"
     name = rust_method_name(op.operation_id)
     summary = op.summary.replace("[", "\\[").replace("]", "\\]")
     doc = f"    /// {op.method.upper()} {op.path} (`{op.operation_id}`)"
@@ -1295,14 +2546,14 @@ def _rust_method(spec: dict, op: Operation) -> list:
         doc += "."
     lines = [doc]
     signature = f"    pub async fn {name}({', '.join(args)})" \
-                " -> Result<serde_json::Value, Error> {"
+                f" -> Result<{response_t}, Error> {{"
     if len(signature) <= 100:
         lines.append(signature)
     else:
         lines.append(f"    pub async fn {name}(")
         for arg in args:
             lines.append(f"        {arg},")
-        lines.append("    ) -> Result<serde_json::Value, Error> {")
+        lines.append(f"    ) -> Result<{response_t}, Error> {{")
     path_line, path_arg = _rust_path_line(op)
     lines.append(path_line)
     query_pushes = [p for p in op.params if p.location == "query"]
@@ -1323,24 +2574,44 @@ def _rust_method(spec: dict, op: Operation) -> list:
         lines.extend(_rust_push(spec, param, "headers"))
     if not op.has_body:
         body_arg = "None"
+    elif body_t == "serde_json::Value" or \
+            body_t == "Option<serde_json::Value>":
+        body_arg = "Some(&body)" if op.body_required else "body.as_ref()"
     elif op.body_required:
+        lines.append("        let body =")
+        lines.append(
+            "            serde_json::to_value(&body)"
+            ".map_err(|error| Error::BodyEncode(error.to_string()))?;")
         body_arg = "Some(&body)"
     else:
+        lines.append("        let body = body")
+        lines.append("            .as_ref()")
+        lines.append("            .map(serde_json::to_value)")
+        lines.append("            .transpose()")
+        lines.append(
+            "            .map_err(|error| Error::BodyEncode(error.to_string()))?;")
         body_arg = "body.as_ref()"
-    call = (f"        self.request(reqwest::Method::{op.method.upper()}, "
-            f"{path_arg}, &query, &headers, {body_arg})")
-    if len(call) <= 100:
-        lines.append(call)
-        lines.append("            .await")
+    request_line = (
+        f"            .request(reqwest::Method::{op.method.upper()}, "
+        f"{path_arg}, &query, &headers, {body_arg})")
+    lines.append("        let value = self")
+    if len(request_line) <= 100:
+        lines.append(request_line)
     else:
-        lines.append("        self.request(")
-        lines.append(f"            reqwest::Method::{op.method.upper()},")
-        lines.append(f"            {path_arg},")
-        lines.append("            &query,")
-        lines.append("            &headers,")
-        lines.append(f"            {body_arg},")
-        lines.append("        )")
-        lines.append("        .await")
+        lines.append("            .request(")
+        lines.append(f"                reqwest::Method::{op.method.upper()},")
+        lines.append(f"                {path_arg},")
+        lines.append("                &query,")
+        lines.append("                &headers,")
+        lines.append(f"                {body_arg},")
+        lines.append("            )")
+    lines.append("            .await?;")
+    if response_t == "serde_json::Value":
+        lines.append("        Ok(value)")
+    else:
+        lines.append(f"        serde_json::from_value::<{response_t}>(value)")
+        lines.append(
+            "            .map_err(|error| Error::Decode(error.to_string()))")
     lines.append("    }")
     return lines
 
@@ -1396,7 +2667,8 @@ def _rust_path_line(op: Operation) -> tuple:
 
 def generate_rust_cargo_toml(spec: dict, spec_sha256: str, crate_name: str,
                              crate_version: str, ws_spec: dict = None,
-                             ws_spec_sha256: str = None) -> str:
+                             ws_spec_sha256: str = None,
+                             signing: bool = False) -> str:
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", crate_name):
         raise SpecError(f"invalid Rust crate name: {crate_name!r}")
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", crate_version):
@@ -1441,8 +2713,17 @@ def generate_rust_cargo_toml(spec: dict, spec_sha256: str, crate_name: str,
         "[dependencies]",
         'reqwest = { version = "0.12", default-features = false, '
         'features = ["rustls-tls"] }',
-        'serde_json = "1"',
+        'serde = { version = "1", features = ["derive"] }',
+        # preserve_order: typed/Value map order is load-bearing for
+        # msgpack signing and must survive a to_value round-trip.
+        'serde_json = { version = "1", features = ["preserve_order"] }',
     ])
+    if signing:
+        lines.extend([
+            'k256 = { version = "0.13", features = ["ecdsa"] }',
+            'rmp-serde = "1"',
+            'sha3 = "0.11"',
+        ])
     if ws:
         # WS runtime deps only when a WS spec was given (CONV-RS-5.3).
         # tokio-tungstenite 0.29 matches client/ in this repo; rustls
@@ -1467,21 +2748,46 @@ def generate_rust_cargo_toml(spec: dict, spec_sha256: str, crate_name: str,
 def generate_rust_crate(spec: dict, spec_sha256: str, crate_name: str,
                         crate_version: str = "0.1.0",
                         ws_spec: dict = None,
-                        ws_spec_sha256: str = None) -> dict:
+                        ws_spec_sha256: str = None,
+                        signing_descriptor: dict = None) -> dict:
     """Return {relative path: content} for a publishable Rust crate.
 
-    With ws_spec (parsed AsyncAPI 3), also emits src/ws.rs and the WS
-    runtime dependencies; without it, output is REST-only as before.
+    Always emits typed payload models (src/models.rs; plus
+    src/ws_models.rs with a WS spec). Signing (src/signing.rs) is
+    emitted only from a complete structured x-signing descriptor --
+    the explicit signing_descriptor overlay wins, else the spec's
+    info.x-signing when complete; incomplete x-signing generates
+    nothing. With ws_spec (parsed AsyncAPI 3), also emits src/ws.rs
+    and the WS runtime dependencies.
     """
+    descriptor = signing_descriptor
+    if descriptor is not None:
+        descriptor = _validate_signing_descriptor(descriptor)
+    else:
+        descriptor = signing_descriptor_from_spec(spec)
+    operations = collect_operations(spec)
+    models = _operation_models(spec, operations)
     crate = {
         "Cargo.toml": generate_rust_cargo_toml(
             spec, spec_sha256, crate_name, crate_version,
-            ws_spec=ws_spec, ws_spec_sha256=ws_spec_sha256),
+            ws_spec=ws_spec, ws_spec_sha256=ws_spec_sha256,
+            signing=descriptor is not None),
         "src/lib.rs": generate_rust_lib(
-            spec, spec_sha256, ws=ws_spec is not None),
+            spec, spec_sha256, ws=ws_spec is not None,
+            signing=descriptor is not None, models=models),
+        "src/models.rs": models.render(
+            _models_header(spec, spec_sha256, "models")),
     }
+    if descriptor is not None:
+        crate["src/signing.rs"] = generate_rust_signing(
+            spec, spec_sha256, descriptor)
     if ws_spec is not None:
-        crate["src/ws.rs"] = generate_rust_ws(ws_spec, ws_spec_sha256)
+        ws_models, event_variants = _ws_models(ws_spec)
+        crate["src/ws_models.rs"] = ws_models.render(
+            _models_header(ws_spec, ws_spec_sha256, "ws_models"))
+        crate["src/ws.rs"] = generate_rust_ws(
+            ws_spec, ws_spec_sha256, models=ws_models,
+            event_variants=event_variants)
     return crate
 
 
@@ -1495,6 +2801,8 @@ class WsChannel:
     address: str  # channel address (wire channel name)
     subscription_type: str = None  # None = not a subscribe channel
     required_fields: list = field(default_factory=list)
+    subscription_schema: dict = None  # raw schema node (may be $ref)
+    event_payloads: list = field(default_factory=list)  # [(msg, schema)]
 
 
 def load_ws_spec(raw: bytes) -> dict:
@@ -1521,7 +2829,7 @@ def load_ws_spec(raw: bytes) -> dict:
 
 
 def _subscribe_payload(spec: dict, channel: dict):
-    """Return (payload, subscription_schema) for a subscribe message."""
+    """Return (payload, subscription_schema, raw_node) for subscribe."""
     for message in (channel.get("messages") or {}).values():
         message = _resolve(spec, message)
         if not isinstance(message, dict):
@@ -1533,8 +2841,10 @@ def _subscribe_payload(spec: dict, channel: dict):
         method_enum = (props.get("method") or {}).get("enum") or []
         if "subscribe" in method_enum and "subscription" in props:
             subscription = _resolve(spec, props["subscription"])
-            return payload, subscription if isinstance(subscription, dict) else {}
-    return None, None
+            return (payload,
+                    subscription if isinstance(subscription, dict) else {},
+                    props["subscription"])
+    return None, None, None
 
 
 def collect_ws_channels(spec: dict) -> list:
@@ -1550,9 +2860,20 @@ def collect_ws_channels(spec: dict) -> list:
         messages = channel.get("messages")
         if messages is not None and not isinstance(messages, dict):
             raise SpecError(f"ws channel {name!r} messages is not a mapping")
-        payload, subscription = _subscribe_payload(spec, channel)
+        payload, subscription, subscription_node = _subscribe_payload(
+            spec, channel)
         subscription_type = None
         required_fields: list = []
+        event_payloads = []
+        for message_name, raw_message in (messages or {}).items():
+            message = _resolve(spec, raw_message)
+            if not isinstance(message, dict):
+                continue
+            node = message.get("payload")
+            resolved = _resolve(spec, node or {})
+            if isinstance(resolved, dict) and \
+                    "channel" in (resolved.get("properties") or {}):
+                event_payloads.append((str(message_name), node))
         if payload is not None:
             # Subscription discriminator: the subscription schema's
             # `type` enum wins (e.g. userEvents channel address "user"
@@ -1572,7 +2893,9 @@ def collect_ws_channels(spec: dict) -> list:
         channels.append(WsChannel(
             name=str(name), address=address,
             subscription_type=subscription_type,
-            required_fields=required_fields))
+            required_fields=required_fields,
+            subscription_schema=subscription_node,
+            event_payloads=event_payloads))
     if not any(c.subscription_type for c in channels):
         raise SpecError("ws spec has no subscribe channel "
                         "(method enum subscribe + subscription payload)")
@@ -1685,11 +3008,12 @@ type WsStream =
 
 /// Generated WebSocket client. `ws_url` is required and explicit:
 /// pass one of the `WS_SERVER_*` consts or your own URL; this client
-/// never defaults to a mainnet endpoint. Events are raw JSON
-/// passthrough (`serde_json::Value`): unknown channels, fields and
-/// enum values never crash decode. No signing/auth is generated;
-/// public subscribe channels need none, user channels carry the user
-/// address inside the subscription object itself.
+/// never defaults to a mainnet endpoint. Events decode into the
+/// typed `ws_models::WsEvent` union (`next_event`); unknown
+/// channels, fields and enum values are preserved, never a decode
+/// crash, and `next_event_raw` keeps the raw JSON. Public subscribe
+/// channels need no auth; user channels carry the user address
+/// inside the subscription object itself.
 pub struct WsClient {
     stream: WsStream,
 }
@@ -1737,7 +3061,8 @@ impl WsClient {
             .map_err(|error| WsError::Transport(error.to_string()))
     }
 
-    /// Subscribe with a raw subscription object:
+    /// Subscribe with a raw subscription object (prefer the typed
+    /// per-channel helpers where the spec models the subscription):
     /// `{"method":"subscribe","subscription":<subscription>}`.
     /// Prefer the per-channel `subscribe_*` helpers, which pin the
     /// subscription `type` from the spec.
@@ -1758,11 +3083,11 @@ impl WsClient {
         .await
     }
 
-    /// Next event as raw JSON passthrough. `Ok(None)` means the
+    /// Next event as raw JSON. `Ok(None)` means the
     /// server closed the connection. Non-JSON text frames pass
     /// through as JSON strings; protocol ping/pong/frame messages
     /// are handled internally and never returned.
-    pub async fn next_event(&mut self) -> Result<Option<serde_json::Value>, WsError> {
+    pub async fn next_event_raw(&mut self) -> Result<Option<serde_json::Value>, WsError> {
         loop {
             match self.stream.next().await {
                 None => return Ok(None),
@@ -1970,10 +3295,55 @@ async fn connect_via_proxy(ws_url: &str, proxy: &ProxyAddr) -> Result<WsStream, 
 '''
 
 
-def generate_rust_ws(spec: dict, ws_spec_sha256: str) -> str:
+def _ws_models(spec: dict):
+    """(RustModels, event variant names) for an AsyncAPI spec.
+
+    Registers every component schema, each subscribe channel's typed
+    subscription, each channel event payload (`channel`-discriminated
+    messages) as `<Channel>Event`, and a `WsEvent` union over them
+    (Unknown(Value) fallback for unmodelled channels).
+    """
+    models = RustModels(spec)
+    models.register_components()
+    channels = collect_ws_channels(spec)
+    variants = []
+    taken: set = set()
+    for channel in channels:
+        if channel.subscription_schema is not None:
+            models.type_expr(
+                channel.subscription_schema,
+                f"{rust_type_name(channel.name)}Subscription")
+        for message_name, node in channel.event_payloads:
+            resolved = _resolve(spec, node or {})
+            channel_prop = (resolved.get("properties") or {}).get(
+                "channel") or {}
+            channel_prop = _resolve(spec, channel_prop)
+            enum = channel_prop.get("enum") or []
+            wire = str(enum[0]) if len(enum) == 1 else str(
+                channel_prop.get("example") or channel.address)
+            type_name = models.register_named(
+                f"{rust_type_name(wire)}Event", node)
+            variant = _rust_variant_name(wire, taken)
+            variants.append((variant, type_name, node))
+            _ = message_name
+    if variants:
+        definition = _ModelDef(
+            name="WsEvent", schema={"oneOf": [v[2] for v in variants]},
+            kind="union", variants=variants, expanded=True)
+        if "WsEvent" not in models.defs:
+            models.defs["WsEvent"] = definition
+            models.order.append("WsEvent")
+    return models, [v[0] for v in variants]
+
+
+def generate_rust_ws(spec: dict, ws_spec_sha256: str,
+                     models: RustModels = None,
+                     event_variants: list = None) -> str:
     channels = collect_ws_channels(spec)
     servers = ws_servers(spec)
     ping = ws_ping_method(spec)
+    if models is None:
+        models, event_variants = _ws_models(spec)
     title = _clean_comment(str(spec["info"].get("title", "API")))
     subscribe_channels = [c for c in channels if c.subscription_type]
     lines = [
@@ -1983,10 +3353,11 @@ def generate_rust_ws(spec: dict, ws_spec_sha256: str) -> str:
         "// Regenerate from the spec; hand edits will be overwritten.",
         "",
         "//! Generated WebSocket client from the AsyncAPI spec: one",
-        "//! `subscribe_*`/`unsubscribe_*` helper per subscribe channel,",
-        "//! raw JSON event passthrough (`serde_json::Value`). Typed",
-        "//! payload structs are NOT generated in v1; signing/auth is",
-        "//! NOT generated either.",
+        "//! typed `subscribe_*`/`unsubscribe_*` helper per subscribe",
+        "//! channel (subscription models in [`crate::ws_models`]),",
+        "//! events as the typed `ws_models::WsEvent` union via",
+        "//! `next_event` (raw JSON via `next_event_raw`). Unknown",
+        "//! channels/fields/enum values are preserved.",
         "",
         "use std::fmt;",
         "",
@@ -2018,7 +3389,33 @@ def generate_rust_ws(spec: dict, ws_spec_sha256: str) -> str:
     lines.append("")
     lines.append("impl WsClient {")
     first = True
+    if event_variants:
+        first = False
+        lines.extend([
+            "    /// Next event as the typed `ws_models::WsEvent` union.",
+            "    /// `Ok(None)` means the server closed the connection;",
+            "    /// unmodelled channels decode as `WsEvent::Unknown`.",
+            "    pub async fn next_event(&mut self) "
+            "-> Result<Option<crate::ws_models::WsEvent>, WsError> {",
+            "        match self.next_event_raw().await? {",
+            "            None => Ok(None),",
+            "            Some(value) => Ok(Some(",
+            "                serde_json::from_value::<crate::ws_models::WsEvent>(value)"
+            ".unwrap_or_else(|_| {",
+            "                    crate::ws_models::WsEvent::Unknown(serde_json::Value::Null)",
+            "                }),",
+            "            )),",
+            "        }",
+            "    }",
+        ])
     for channel in subscribe_channels:
+        sub_t = "serde_json::Value"
+        if channel.subscription_schema is not None:
+            sub_t = models.type_expr(
+                channel.subscription_schema,
+                f"{rust_type_name(channel.name)}Subscription")
+            if sub_t != "serde_json::Value":
+                sub_t = f"crate::ws_models::{sub_t}"
         for method in ("subscribe", "unsubscribe"):
             if not first:
                 lines.append("")
@@ -2034,15 +3431,21 @@ def generate_rust_ws(spec: dict, ws_spec_sha256: str) -> str:
             doc += "). The `type` field is pinned from the spec."
             lines.append(doc)
             signature = (f"    pub async fn {helper}(&mut self, "
-                         "subscription: serde_json::Value) "
+                         f"subscription: {sub_t}) "
                          "-> Result<(), WsError> {")
             if len(signature) <= 100:  # rustfmt-clean by construction
                 lines.append(signature)
             else:
                 lines.append(f"    pub async fn {helper}(")
                 lines.append("        &mut self,")
-                lines.append("        subscription: serde_json::Value,")
+                lines.append(f"        subscription: {sub_t},")
                 lines.append("    ) -> Result<(), WsError> {")
+            if sub_t != "serde_json::Value":
+                lines.append(
+                    "        let subscription = serde_json::to_value(&subscription)")
+                lines.append(
+                    "            .map_err(|error| "
+                    "WsError::InvalidSubscription(error.to_string()))?;")
             call = (f"subscription_message({_toml_string(method)}, "
                     f"{_toml_string(channel.subscription_type)}, "
                     "subscription)?;")
@@ -2084,7 +3487,8 @@ def generate_rust_ws(spec: dict, ws_spec_sha256: str) -> str:
 def convert(spec_path: Path, out_dir: Path, go_package: str,
             languages: list, rust_crate: str = None,
             rust_crate_version: str = "0.1.0",
-            ws_spec_path: Path = None) -> dict:
+            ws_spec_path: Path = None,
+            signing_descriptor_path: Path = None) -> dict:
     raw = spec_path.read_bytes()
     spec_sha256 = hashlib.sha256(raw).hexdigest()
     spec = load_spec(raw)
@@ -2098,6 +3502,14 @@ def convert(spec_path: Path, out_dir: Path, go_package: str,
         ws_raw = ws_spec_path.read_bytes()
         ws_spec_sha256 = hashlib.sha256(ws_raw).hexdigest()
         ws_spec = load_ws_spec(ws_raw)
+    signing_descriptor = None
+    if signing_descriptor_path is not None:
+        if "rust" not in languages:
+            raise SpecError(
+                "--signing-descriptor requires the rust target "
+                "(signing generation is Rust-only)")
+        signing_descriptor = load_signing_descriptor(
+            signing_descriptor_path.read_bytes())
     # Generate everything in memory first: invalid spec = no output.
     outputs: dict[Path, str] = {}
     if "go" in languages:
@@ -2117,7 +3529,8 @@ def convert(spec_path: Path, out_dir: Path, go_package: str,
         for rel_path, content in generate_rust_crate(
                 spec, spec_sha256, rust_crate, rust_crate_version,
                 ws_spec=ws_spec,
-                ws_spec_sha256=ws_spec_sha256).items():
+                ws_spec_sha256=ws_spec_sha256,
+                signing_descriptor=signing_descriptor).items():
             outputs[out_dir / "rust" / rel_path] = content
     for path, content in outputs.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2156,6 +3569,11 @@ def main(argv=None) -> int:
                              "rust language target")
     parser.add_argument("--rust-crate-version", default="0.1.0",
                         help="version for the generated Rust crate")
+    parser.add_argument("--signing-descriptor", type=Path, default=None,
+                        help="YAML/JSON x-signing descriptor overlay for "
+                             "when the spec's info.x-signing is absent or "
+                             "incomplete; Rust target only, writes "
+                             "rust/src/signing.rs")
     args = parser.parse_args(argv)
     languages = [part.strip() for part in args.languages.split(",") if part.strip()]
     if not languages or any(
@@ -2168,11 +3586,15 @@ def main(argv=None) -> int:
     if args.ws_spec and "rust" not in languages:
         parser.error("--ws-spec requires the rust target "
                      "(--languages rust --rust-crate <name>)")
+    if args.signing_descriptor and "rust" not in languages:
+        parser.error("--signing-descriptor requires the rust target "
+                     "(--languages rust --rust-crate <name>)")
     try:
         result = convert(args.spec, args.out, args.go_package, languages,
                          rust_crate=args.rust_crate,
                          rust_crate_version=args.rust_crate_version,
-                         ws_spec_path=args.ws_spec)
+                         ws_spec_path=args.ws_spec,
+                         signing_descriptor_path=args.signing_descriptor)
     except (SpecError, OSError) as exc:
         print(f"convert: error: {exc}", file=sys.stderr)
         return 2

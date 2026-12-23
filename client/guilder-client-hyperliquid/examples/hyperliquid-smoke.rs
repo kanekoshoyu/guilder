@@ -10,7 +10,7 @@ use guilder_client_hyperliquid::{HyperliquidClient, HyperliquidNetwork};
 #[tokio::main]
 async fn main() {
     // 1. Build the client directly. Provenance is pinned inside it.
-    let client = HyperliquidClient::with_network(HyperliquidNetwork::Mainnet);
+    let client = HyperliquidClient::with_network(HyperliquidNetwork::Testnet);
     client
         .verify_provenance(&client.provenance())
         .expect("provenance pinned to trading.yaml");

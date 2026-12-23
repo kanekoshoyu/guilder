@@ -1,21 +1,18 @@
-//! Provenance, kept inside the Hyperliquid client (no shared layer).
-//!
-//! Above = guilder-abstraction (+ guilder-core); below = each exchange
-//! implements the abstraction directly. This client pins itself to the
-//! generated `trading.yaml` version/sha256 consts, fail-closed.
+//! Provenance: pinned to BOTH the generated trading.yaml
+//! (abstraction) and the generated exchange-collection client
+//! (spec + converter), fail-closed.
 
-use crate::client::HyperliquidClient;
+use crate::venue::{generated, HyperliquidClient};
 use guilder_abstraction::{Provenance, TRADING_YAML_SHA256, TRADING_YAML_VERSION};
 
-/// Provenance of this hand-written client against trading.yaml 0.2.0.
-/// Spec fields name the venue API surface it was written against; the
-/// converter fields become real when the generated HL client replaces
-/// this one.
+/// Provenance of this client: spec/converter fields come from the
+/// generated client's own consts, trading.yaml fields from the
+/// generated abstraction's consts. No handwritten placeholders.
 pub fn hyperliquid_provenance() -> Provenance {
     Provenance {
-        spec_version: "hyperliquid-api-2026-12".to_string(),
-        spec_sha256: TRADING_YAML_SHA256.to_string(),
-        converter_version: concat!("handwritten-", env!("CARGO_PKG_VERSION")).to_string(),
+        spec_version: generated::SPEC_VERSION.to_string(),
+        spec_sha256: generated::SPEC_SHA256.to_string(),
+        converter_version: generated::CONVERTER_VERSION.to_string(),
         trading_yaml_version: TRADING_YAML_VERSION.to_string(),
         trading_yaml_sha256: TRADING_YAML_SHA256.to_string(),
     }
@@ -27,18 +24,13 @@ impl HyperliquidClient {
         hyperliquid_provenance()
     }
 
-    /// Fail closed unless `expected` matches the generated trading.yaml
-    /// version + sha256 this client was built against.
+    /// Fail closed unless `expected` matches every pin this client
+    /// was built against (trading.yaml + generated spec/converter).
     pub fn verify_provenance(&self, expected: &Provenance) -> Result<(), String> {
-        if expected.trading_yaml_version != TRADING_YAML_VERSION
-            || expected.trading_yaml_sha256 != TRADING_YAML_SHA256
-        {
+        let actual = hyperliquid_provenance();
+        if *expected != actual {
             return Err(format!(
-                "provenance mismatch: expected trading.yaml {} {}, client pinned to {} {}",
-                expected.trading_yaml_version,
-                expected.trading_yaml_sha256,
-                TRADING_YAML_VERSION,
-                TRADING_YAML_SHA256,
+                "provenance mismatch: expected {expected:?}, client pinned to {actual:?}"
             ));
         }
         Ok(())
@@ -52,11 +44,16 @@ mod tests {
 
     #[test]
     fn provenance_pinned_and_fail_closed() {
+        // Construction must not require a tokio runtime (WS runtime
+        // is lazy); this test runs on a plain thread.
         let client = HyperliquidClient::with_network(HyperliquidNetwork::Testnet);
-        assert_eq!(client.provenance().trading_yaml_version, "0.2.0");
+        let prov = client.provenance();
+        assert_eq!(prov.trading_yaml_version, "0.2.0");
+        assert_eq!(prov.spec_sha256, generated::SPEC_SHA256);
+        assert_eq!(prov.converter_version, generated::CONVERTER_VERSION);
         assert!(client.verify_provenance(&hyperliquid_provenance()).is_ok());
         let mut wrong = hyperliquid_provenance();
-        wrong.trading_yaml_sha256 = "0".repeat(64);
+        wrong.spec_sha256 = "0".repeat(64);
         assert!(client.verify_provenance(&wrong).is_err());
     }
 }

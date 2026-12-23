@@ -264,7 +264,8 @@ class GeneratedRustTests(unittest.TestCase):
         self.cargo = self.crate["Cargo.toml"]
 
     def test_publishable_crate_shape(self):
-        self.assertEqual(set(self.crate), {"Cargo.toml", "src/lib.rs"})
+        self.assertEqual(set(self.crate),
+                         {"Cargo.toml", "src/lib.rs", "src/models.rs"})
         self.assertIn('name = "exchange-collection-demo"', self.cargo)
         self.assertIn('version = "0.1.0"', self.cargo)
         self.assertIn('license = "MIT"', self.cargo)

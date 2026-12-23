@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 — 2026-12-23 (in-repo only, do not publish/republish)
+- Rebuilt on the generated `exchange-collection-hyperliquid` client (path dep `converter/examples/hyperliquid/rust` until crates.io publish is approved): REST via generated `get_info_or_orders`/`post_exchange`, WS via generated `ws::WsClient` subscribe helpers. Handwritten transport deleted (`client.rs`, `ws/*` transport/outbound, `guilder-stress-test` bin; direct `reqwest`/`tokio-tungstenite` deps gone).
+- Orphan rule: foreign trait + foreign generated type cannot be implemented in this crate (E0210), so the ONE local venue type `HyperliquidClient` owns the generated client + venue state and implements guilder-abstraction directly (`venue.rs`/`traits.rs`); conversion `convert.rs`, signing glue `signing.rs` (generated client does not sign), budgets `budget.rs` (was `rate_limiter`), WS runtime `runtime.rs` (reconnect/heartbeat/replay/backpressure inside the client). Generated client re-exported as `generated`.
+- Provenance now pins generated spec/converter consts + trading.yaml, fail-closed; construction no longer requires a tokio runtime (WS runtime lazy).
+- Gaps (fail-closed, not faked): generated client is raw-JSON only (no typed payloads/signing); `get_leaderboard` returns Err (stats-data GET absent from spec, no generic GET); WS user-events uses generated generic `subscribe` because the generated helper pins wire type `userEvents` vs live `user`.
+
 ## 0.8.2 — 2026-12-23 (in-repo only, crates.io copy deleted, do not republish)
 - No middleware layer (Mister Sho hard order): `guilder-middleware` dependency and `middleware_adapter` (facade/VenueHooks/MiddlewareConfig) deleted. `HyperliquidClient` implements the guilder-abstraction traits directly; provenance pinned inside the client (`provenance()` / `verify_provenance()`, fail-closed). Direction: each exchange implements the abstraction directly on the exchange-collection generated client (generator-produced, published to crates.io for version management; Guilder client connects abstraction to it). This crate is still hand-written and NOT final; rebuild not done in this change.
 

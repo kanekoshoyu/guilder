@@ -166,13 +166,15 @@ class WsGenerateTests(unittest.TestCase):
 
     def test_crate_shape_and_ws_deps_only_with_ws_spec(self):
         self.assertEqual(set(self.crate),
-                         {"Cargo.toml", "src/lib.rs", "src/ws.rs"})
+                         {"Cargo.toml", "src/lib.rs", "src/models.rs",
+                          "src/ws.rs", "src/ws_models.rs"})
         self.assertIn("pub mod ws;", self.lib)
         for dep in ("tokio-tungstenite", "futures-util", "tokio ="):
             self.assertIn(dep, self.cargo)
         rest_only = convert.generate_rust_crate(
             base_spec(), SHA, "exchange-collection-demo", "0.1.0")
-        self.assertEqual(set(rest_only), {"Cargo.toml", "src/lib.rs"})
+        self.assertEqual(set(rest_only),
+                         {"Cargo.toml", "src/lib.rs", "src/models.rs"})
         self.assertNotIn("pub mod ws;", rest_only["src/lib.rs"])
         self.assertNotIn("tokio-tungstenite", rest_only["Cargo.toml"])
         self.assertNotIn("futures-util", rest_only["Cargo.toml"])
@@ -197,6 +199,9 @@ class WsGenerateTests(unittest.TestCase):
         self.assertIn("pub async fn ping(", self.ws)
         self.assertIn("pub async fn next_event(", self.ws)
         self.assertIn("Result<Option<serde_json::Value>, WsError>", self.ws)
+        self.assertIn("next_event_raw", self.ws)
+        self.assertIn("crate::ws_models::WsEvent", self.ws)
+        self.assertIn("subscription: crate::ws_models::SubL2Book", self.ws)
         self.assertIn("HTTPS_PROXY", self.ws)  # CONNECT tunnel support
         # 2 subscribe channels x subscribe/unsubscribe + generic pair.
         self.assertEqual(self.ws.count("pub async fn subscribe_"), 2)

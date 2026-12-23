@@ -39,6 +39,9 @@ class HyperliquidExampleTests(unittest.TestCase):
         cls.lib = (RUST_EXAMPLE / "src" / "lib.rs").read_text()
         cls.ws = (RUST_EXAMPLE / "src" / "ws.rs").read_text()
         cls.cargo = (RUST_EXAMPLE / "Cargo.toml").read_text()
+        cls.models = (RUST_EXAMPLE / "src" / "models.rs").read_text()
+        cls.ws_models = (RUST_EXAMPLE / "src" / "ws_models.rs").read_text()
+        cls.signing = (RUST_EXAMPLE / "src" / "signing.rs").read_text()
 
     def test_crate_identity(self):
         self.assertIn('name = "exchange-collection-hyperliquid"', self.cargo)
@@ -67,10 +70,27 @@ class HyperliquidExampleTests(unittest.TestCase):
         for path in ('"/info"', '"/exchange"', '"/core"'):
             self.assertIn(path, self.lib)
 
-    def test_no_mainnet_default_no_signing_generated(self):
+    def test_no_mainnet_default_typed_payloads_and_signing(self):
         self.assertNotIn("api.hyperliquid.xyz", self.lib)
         self.assertIn("Error::EmptyBaseUrl", self.lib)
         self.assertIn("pub type AuthHeaderHook", self.lib)
+        # Typed discriminated info/exchange payloads, not raw Value.
+        self.assertIn("body: models::GetInfoOrOrdersRequest", self.lib)
+        self.assertIn("body: models::PostExchangeRequest", self.lib)
+        self.assertIn("pub enum GetInfoOrOrdersRequest {", self.models)
+        self.assertIn("MetaRequest(MetaRequest)", self.models)
+        self.assertIn("Unknown(serde_json::Value)", self.models)
+        self.assertIn("Unknown(String)", self.models)  # unknown enums
+        # Signing generated from the x-signing overlay descriptor
+        # (upstream spec x-signing stub is incomplete; see README).
+        self.assertIn("pub mod signing;", self.lib)
+        self.assertIn("pub fn sign_l1_action", self.signing)
+        for dep in ("k256", "rmp-serde", "sha3", "serde ="):
+            self.assertIn(dep, self.cargo)
+        # Typed WS subscription + event union.
+        self.assertIn("subscription: crate::ws_models::SubL2Book", self.ws)
+        self.assertIn("pub enum WsEvent {", self.ws_models)
+        self.assertIn("L2Book(L2BookEvent)", self.ws_models)
 
     def test_ws_module_provenance_and_helpers(self):
         self.assertIn("pub mod ws;", self.lib)
