@@ -1,12 +1,12 @@
 use crate::{BackpressurePolicy, BoundedQueue, HeartbeatMonitor, ReconnectPolicy};
 use std::fmt;
 
-/// Per-venue HAL config modes. Constructed only through
-/// [`HalConfig::new`], which validates every field: invalid config is an
+/// Per-venue middleware config modes. Constructed only through
+/// [`MiddlewareConfig::new`], which validates every field: invalid config is an
 /// `Err` at boot. There is deliberately no `Default` impl and no
 /// synthesized fallback value for any field.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HalConfig {
+pub struct MiddlewareConfig {
     heartbeat_stale_after_ms: i64,
     reconnect_delays_ms: Vec<i64>,
     queue_capacity: usize,
@@ -14,7 +14,7 @@ pub struct HalConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HalConfigError {
+pub enum MiddlewareConfigError {
     /// `heartbeat_stale_after_ms` must be > 0.
     HeartbeatStaleAfterNotPositive(i64),
     /// `reconnect_delays_ms` must name at least one delay.
@@ -27,7 +27,7 @@ pub enum HalConfigError {
     CapacityZero(&'static str),
 }
 
-impl fmt::Display for HalConfigError {
+impl fmt::Display for MiddlewareConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HeartbeatStaleAfterNotPositive(v) => {
@@ -45,28 +45,28 @@ impl fmt::Display for HalConfigError {
     }
 }
 
-impl std::error::Error for HalConfigError {}
+impl std::error::Error for MiddlewareConfigError {}
 
-impl HalConfig {
+impl MiddlewareConfig {
     pub fn new(
         heartbeat_stale_after_ms: i64,
         reconnect_delays_ms: Vec<i64>,
         queue_capacity: usize,
         backpressure: BackpressurePolicy,
-    ) -> Result<Self, HalConfigError> {
+    ) -> Result<Self, MiddlewareConfigError> {
         if heartbeat_stale_after_ms <= 0 {
-            return Err(HalConfigError::HeartbeatStaleAfterNotPositive(
+            return Err(MiddlewareConfigError::HeartbeatStaleAfterNotPositive(
                 heartbeat_stale_after_ms,
             ));
         }
         if reconnect_delays_ms.is_empty() {
-            return Err(HalConfigError::ReconnectDelaysEmpty);
+            return Err(MiddlewareConfigError::ReconnectDelaysEmpty);
         }
         if let Some(&bad) = reconnect_delays_ms.iter().find(|&&d| d < 0) {
-            return Err(HalConfigError::ReconnectDelayNegative(bad));
+            return Err(MiddlewareConfigError::ReconnectDelayNegative(bad));
         }
         if queue_capacity == 0 {
-            return Err(HalConfigError::QueueCapacityZero);
+            return Err(MiddlewareConfigError::QueueCapacityZero);
         }
         Ok(Self {
             heartbeat_stale_after_ms,
@@ -97,17 +97,17 @@ impl HalConfig {
     pub fn heartbeat_monitor(&self) -> HeartbeatMonitor {
         // Validated > 0 in `new`, so construction cannot fail.
         HeartbeatMonitor::new(self.heartbeat_stale_after_ms)
-            .expect("heartbeat_stale_after_ms validated in HalConfig::new")
+            .expect("heartbeat_stale_after_ms validated in MiddlewareConfig::new")
     }
 
     pub fn reconnect_policy(&self) -> ReconnectPolicy {
         ReconnectPolicy::new(self.reconnect_delays_ms.clone())
-            .expect("reconnect_delays_ms validated in HalConfig::new")
+            .expect("reconnect_delays_ms validated in MiddlewareConfig::new")
     }
 
     pub fn bounded_queue<T>(&self) -> BoundedQueue<T> {
         BoundedQueue::new(self.queue_capacity, self.backpressure)
-            .expect("queue_capacity validated in HalConfig::new")
+            .expect("queue_capacity validated in MiddlewareConfig::new")
     }
 }
 
@@ -115,8 +115,8 @@ impl HalConfig {
 mod tests {
     use super::*;
 
-    fn valid() -> Result<HalConfig, HalConfigError> {
-        HalConfig::new(5_000, vec![100, 500, 2_000], 64, BackpressurePolicy::Coalescible)
+    fn valid() -> Result<MiddlewareConfig, MiddlewareConfigError> {
+        MiddlewareConfig::new(5_000, vec![100, 500, 2_000], 64, BackpressurePolicy::Coalescible)
     }
 
     #[test]
@@ -136,29 +136,29 @@ mod tests {
     #[test]
     fn invalid_config_is_err_never_defaulted() {
         assert_eq!(
-            HalConfig::new(0, vec![100], 1, BackpressurePolicy::Lossless),
-            Err(HalConfigError::HeartbeatStaleAfterNotPositive(0))
+            MiddlewareConfig::new(0, vec![100], 1, BackpressurePolicy::Lossless),
+            Err(MiddlewareConfigError::HeartbeatStaleAfterNotPositive(0))
         );
         assert_eq!(
-            HalConfig::new(-1, vec![100], 1, BackpressurePolicy::Lossless),
-            Err(HalConfigError::HeartbeatStaleAfterNotPositive(-1))
+            MiddlewareConfig::new(-1, vec![100], 1, BackpressurePolicy::Lossless),
+            Err(MiddlewareConfigError::HeartbeatStaleAfterNotPositive(-1))
         );
         assert_eq!(
-            HalConfig::new(1_000, vec![], 1, BackpressurePolicy::Lossless),
-            Err(HalConfigError::ReconnectDelaysEmpty)
+            MiddlewareConfig::new(1_000, vec![], 1, BackpressurePolicy::Lossless),
+            Err(MiddlewareConfigError::ReconnectDelaysEmpty)
         );
         assert_eq!(
-            HalConfig::new(1_000, vec![100, -5], 1, BackpressurePolicy::Lossless),
-            Err(HalConfigError::ReconnectDelayNegative(-5))
+            MiddlewareConfig::new(1_000, vec![100, -5], 1, BackpressurePolicy::Lossless),
+            Err(MiddlewareConfigError::ReconnectDelayNegative(-5))
         );
         assert_eq!(
-            HalConfig::new(1_000, vec![100], 0, BackpressurePolicy::Lossless),
-            Err(HalConfigError::QueueCapacityZero)
+            MiddlewareConfig::new(1_000, vec![100], 0, BackpressurePolicy::Lossless),
+            Err(MiddlewareConfigError::QueueCapacityZero)
         );
     }
 
     #[test]
     fn zero_reconnect_delay_is_immediate_retry_not_invalid() {
-        assert!(HalConfig::new(1_000, vec![0], 1, BackpressurePolicy::Lossless).is_ok());
+        assert!(MiddlewareConfig::new(1_000, vec![0], 1, BackpressurePolicy::Lossless).is_ok());
     }
 }

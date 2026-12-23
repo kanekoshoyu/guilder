@@ -1,4 +1,4 @@
-use crate::HalConfigError;
+use crate::MiddlewareConfigError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeartbeatStatus {
@@ -34,9 +34,9 @@ pub struct HeartbeatMonitor {
 }
 
 impl HeartbeatMonitor {
-    pub fn new(stale_after_ms: i64) -> Result<Self, HalConfigError> {
+    pub fn new(stale_after_ms: i64) -> Result<Self, MiddlewareConfigError> {
         if stale_after_ms <= 0 {
-            return Err(HalConfigError::HeartbeatStaleAfterNotPositive(
+            return Err(MiddlewareConfigError::HeartbeatStaleAfterNotPositive(
                 stale_after_ms,
             ));
         }
@@ -183,7 +183,7 @@ mod tests {
     fn invalid_stale_after_is_err() {
         assert_eq!(
             HeartbeatMonitor::new(0).unwrap_err(),
-            HalConfigError::HeartbeatStaleAfterNotPositive(0)
+            MiddlewareConfigError::HeartbeatStaleAfterNotPositive(0)
         );
     }
 }

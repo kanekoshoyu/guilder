@@ -8,6 +8,7 @@ Unopinionated multi-language cross-exchange crypto trading library in Rust.
 |---|---|---|
 | Abstraction | `abstraction/` | Trading traits defined in `trading.yaml`, auto-generated into Rust/Python |
 | Codegen | `abstraction/codegen/` | Reads `trading.yaml` and generates trait code |
+| Middleware | `middleware/` | Shared middleware written once (dedup/sequence/heartbeat/reconnect/resync/backpressure), VenueHooks, GuilderClient facade. Not a hardware abstraction layer — STM32 was a thinking model only |
 | Core | `core/` | Common trading components (`orderbook/`, `account/`, `currency_pair`) built on abstraction |
 | Clients | `client/` | Exchange implementations (Binance, Hyperliquid) |
 

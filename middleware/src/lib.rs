@@ -1,7 +1,11 @@
-//! Guilder HAL middleware (ABS-7, REQUIREMENTS-ABSTRACTION-2026-12-23).
+//! Guilder middleware (ABS-7, REQUIREMENTS-ABSTRACTION-2026-12-23).
+//!
+//! Naming: this is middleware, not a hardware abstraction layer — Guilder
+//! talks to exchanges, not hardware. The STM32 HAL/LL/BSP split was the
+//! thinking model for the layering only.
 //!
 //! Written once, shared by every venue client; per-venue differences are
-//! config modes ([`HalConfig`]), never rewrites. Everything here is
+//! config modes ([`MiddlewareConfig`]), never rewrites. Everything here is
 //! deterministic and clock-free: callers pass timestamps in, so behaviour
 //! is exactly reproducible in tests and backtests.
 //!
@@ -28,7 +32,7 @@ mod sequence;
 pub mod facade;
 pub mod hooks;
 
-pub use config::{HalConfig, HalConfigError};
+pub use config::{MiddlewareConfig, MiddlewareConfigError};
 pub use counters::StreamCounters;
 pub use dedup::{DedupOutcome, DedupWindow};
 pub use heartbeat::{HeartbeatMonitor, HeartbeatStatus};

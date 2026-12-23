@@ -1,13 +1,18 @@
 # Changelog
 
+## guilder-middleware 0.1.0 / guilder-client-hyperliquid 0.8.1 — 2026-12-23
+- Rename: `guilder-hal` -> `guilder-middleware` (crate dir `hal/` -> `middleware/`, lib `guilder_middleware`, `HalConfig` -> `MiddlewareConfig`). Guilder is an exchange library, not hardware; the STM32 HAL was a thinking model only, never the name.
+- `guilder-hal` 0.1.0 is **deprecated, not yanked**: published `guilder-client-hyperliquid` 0.8.0 depends on it, so yanking would break fresh resolution of 0.8.0. Do not use it in new code.
+- HL 0.8.1: depends on `guilder-middleware` 0.1.0, `hal_adapter` -> `middleware_adapter`, config field `hal` -> `middleware`. No behaviour change. Abstraction 0.2.0 / core 0.9.0 unchanged.
+
 ## guilder-client-hyperliquid 0.8.0 — 2026-12-23
 - Abstraction 0.1.30 -> 0.2.0 (Binance client dep likewise); new `hal_adapter`: VenueHooks exactly 4 hooks (connect/auth/subscribe/snapshot), `hyperliquid_guilder_client` facade with pinned provenance, fail-closed before connect
 - WS: honour HTTPS_PROXY via HTTP CONNECT tunnel (tokio-tungstenite ignores env proxy; direct TLS behind egress proxy failed "wrong version number", live tests 0 events). Direct connect unchanged when no proxy configured
 - WS l2Book: `fast: true` — venue default is now slow (~13s gaps measured 2026-12-23), fast restores sub-second updates
 
-## guilder-abstraction 0.2.0 / guilder-hal 0.1.0 / guilder-core 0.9.0 — 2026-12-23
+## guilder-abstraction 0.2.0 / guilder-hal 0.1.0 (renamed guilder-middleware, see above) / guilder-core 0.9.0 — 2026-12-23
 - Abstraction first (ABS-1..12): trading.yaml versioned 0.2.0, generated TRADING_YAML_VERSION/SHA256 provenance consts; stream contract (StreamError/SubscriptionAck/StreamHeartbeat/BackpressurePolicy/ResyncReason), Candle + SubscribeCandles ack/stream, WarmupSource validity, Provenance, MarketDataVenue
-- New guilder-hal 0.1.0: middleware once (dedup/sequence-gap/heartbeat/reconnect/resync/bounded-queue/counters), VenueHooks exactly 4 hooks, GuilderClient facade provenance fail-closed pinned to trading.yaml consts
+- New guilder-hal 0.1.0 (renamed guilder-middleware same day): middleware once (dedup/sequence-gap/heartbeat/reconnect/resync/bounded-queue/counters), VenueHooks exactly 4 hooks, GuilderClient facade provenance fail-closed pinned to trading.yaml consts
 - guilder-core 0.9.0: logical streams (LogicalEnvelope, timestamp-presence completeness); abstraction dep 0.1.30 → 0.2.0
 - Codegen 0.1.5: emits provenance consts. Clients migrated in the 0.8.0 HL entry above
 

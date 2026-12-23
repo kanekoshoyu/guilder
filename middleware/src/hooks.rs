@@ -2,13 +2,13 @@
 //!
 //! A venue adapter implements [`VenueHooks`] and nothing else structural:
 //! reconnect, heartbeat, resync, ordering, dedup and backpressure live in
-//! HAL middleware (ABS-7), written once. If a fifth hook seems necessary,
-//! that is a HAL / `trading.yaml` gap to report, not a venue invention.
+//! middleware (ABS-7), written once. If a fifth hook seems necessary,
+//! that is a middleware / `trading.yaml` gap to report, not a venue invention.
 //!
-//! Hook order in the lifecycle HAL drives: `connect` -> `auth` ->
-//! `subscribe` (per logical stream), with `snapshot` invoked by HAL on
+//! Hook order in the lifecycle middleware drives: `connect` -> `auth` ->
+//! `subscribe` (per logical stream), with `snapshot` invoked by middleware on
 //! resync (gap / reconnect / stale / snapshot-first) to fetch a consistent
-//! snapshot for that stream and hand it to HAL through the adapter's own
+//! snapshot for that stream and hand it to middleware through the adapter's own
 //! channel. Conversion venue-type -> Guilder logical type is thin adapter
 //! glue inside these hooks.
 
@@ -16,9 +16,9 @@ use std::future::Future;
 
 /// The four MSP hooks a venue adapter implements.
 ///
-/// All hooks take `&mut self`: HAL serialises lifecycle transitions, so an
+/// All hooks take `&mut self`: middleware serialises lifecycle transitions, so an
 /// adapter never needs interior mutability just to satisfy this trait.
-/// Returned futures are `Send` so HAL may drive them on a multi-threaded
+/// Returned futures are `Send` so middleware may drive them on a multi-threaded
 /// runtime. Implementors write plain `async fn`s.
 pub trait VenueHooks: Send + Sync {
     /// Venue config (BSP): endpoints, environment, budgets, modes.
@@ -27,7 +27,7 @@ pub trait VenueHooks: Send + Sync {
     /// failure in `connect`, never a synthesized default.
     type Config: Send + Sync;
 
-    /// Venue error type, surfaced to HAL unmodified.
+    /// Venue error type, surfaced to middleware unmodified.
     type Error: Send + Sync;
 
     /// Open transport(s): TLS and endpoint selection from `config`.
@@ -37,7 +37,7 @@ pub trait VenueHooks: Send + Sync {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Sign/authenticate REST and WS, including listen-key/token refresh
-    /// hand-off to HAL timers.
+    /// hand-off to middleware timers.
     fn auth(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Map one logical stream request to venue topic(s)/channel(s),
@@ -47,8 +47,8 @@ pub trait VenueHooks: Send + Sync {
         stream: &str,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Fetch a consistent snapshot for `stream` for HAL resync/warmup.
-    /// The snapshot itself is handed to HAL through the adapter's channel;
+    /// Fetch a consistent snapshot for `stream` for middleware resync/warmup.
+    /// The snapshot itself is handed to middleware through the adapter's channel;
     /// this hook only reports success/failure of the fetch.
     fn snapshot(
         &mut self,
@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     /// Minimal adapter proving the trait is implementable with exactly the
-    /// four hooks and that HAL can drive them in lifecycle order.
+    /// four hooks and that middleware can drive them in lifecycle order.
     #[derive(Default)]
     struct StubVenue {
         calls: Vec<String>,

@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::HalConfig;
+use crate::MiddlewareConfig;
 use guilder_abstraction::{Provenance, TRADING_YAML_SHA256, TRADING_YAML_VERSION};
 #[cfg(test)]
 use guilder_abstraction::BackpressurePolicy;
@@ -30,7 +30,7 @@ pub enum FacadeError {
 impl fmt::Display for FacadeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FacadeError::InvalidConfig(msg) => write!(f, "invalid HAL config: {msg}"),
+            FacadeError::InvalidConfig(msg) => write!(f, "invalid middleware config: {msg}"),
             FacadeError::ProvenanceMismatch { expected, actual } => write!(
                 f,
                 "provenance mismatch: expected {expected:?}, actual {actual:?}"
@@ -45,13 +45,13 @@ impl std::error::Error for FacadeError {}
 ///
 /// `rest` and `ws` are separate fields with separate lifecycles: either
 /// can be borrowed, mutated or taken out ([`Self::into_parts`]) without
-/// touching the other. The facade owns the shared [`HalConfig`] and the
+/// touching the other. The facade owns the shared [`MiddlewareConfig`] and the
 /// [`Provenance`] both transports were built from.
 #[derive(Clone, Debug)]
 pub struct GuilderClient<R, W> {
     rest: R,
     ws: W,
-    config: HalConfig,
+    config: MiddlewareConfig,
     provenance: Provenance,
 }
 
@@ -61,7 +61,7 @@ impl<R, W> GuilderClient<R, W> {
     pub fn new(
         rest: R,
         ws: W,
-        config: HalConfig,
+        config: MiddlewareConfig,
         provenance: Provenance,
     ) -> Result<Self, FacadeError> {
         // Pin to the trading.yaml this binary was generated from: a
@@ -99,7 +99,7 @@ impl<R, W> GuilderClient<R, W> {
         &mut self.ws
     }
 
-    pub fn config(&self) -> &HalConfig {
+    pub fn config(&self) -> &MiddlewareConfig {
         &self.config
     }
 
@@ -122,7 +122,7 @@ impl<R, W> GuilderClient<R, W> {
     }
 
     /// Split the facade back into its separate parts.
-    pub fn into_parts(self) -> (R, W, HalConfig, Provenance) {
+    pub fn into_parts(self) -> (R, W, MiddlewareConfig, Provenance) {
         (self.rest, self.ws, self.config, self.provenance)
     }
 }
@@ -141,8 +141,8 @@ mod tests {
         }
     }
 
-    fn config() -> HalConfig {
-        HalConfig::new(5_000, vec![0, 1_000, 5_000], 1024, BackpressurePolicy::Lossless)
+    fn config() -> MiddlewareConfig {
+        MiddlewareConfig::new(5_000, vec![0, 1_000, 5_000], 1024, BackpressurePolicy::Lossless)
             .unwrap()
     }
 
@@ -233,11 +233,11 @@ mod tests {
     #[test]
     fn invalid_config_fails_closed_no_defaults() {
         for bad in [
-            HalConfig::new(0, vec![0], 1, BackpressurePolicy::Coalescible),
-            HalConfig::new(-1, vec![0], 1, BackpressurePolicy::Coalescible),
-            HalConfig::new(1, vec![], 1, BackpressurePolicy::Coalescible),
-            HalConfig::new(1, vec![-5], 1, BackpressurePolicy::Coalescible),
-            HalConfig::new(1, vec![0], 0, BackpressurePolicy::Coalescible),
+            MiddlewareConfig::new(0, vec![0], 1, BackpressurePolicy::Coalescible),
+            MiddlewareConfig::new(-1, vec![0], 1, BackpressurePolicy::Coalescible),
+            MiddlewareConfig::new(1, vec![], 1, BackpressurePolicy::Coalescible),
+            MiddlewareConfig::new(1, vec![-5], 1, BackpressurePolicy::Coalescible),
+            MiddlewareConfig::new(1, vec![0], 0, BackpressurePolicy::Coalescible),
         ] { assert!(bad.is_err()); }
     }
 }

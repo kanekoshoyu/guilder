@@ -1,7 +1,7 @@
-//! MSP adapter: Hyperliquid on the Guilder HAL (ABS-8/9).
+//! MSP adapter: Hyperliquid on the Guilder middleware (ABS-8/9).
 //!
 //! Exactly the four [`VenueHooks`]; reconnect/heartbeat/resync/dedup/
-//! backpressure stay in HAL middleware + the existing WS manager.
+//! backpressure stay in middleware + the existing WS manager.
 //! Stream names are the manager labels: `l2Book:BTC`, `trades:BTC`,
 //! `candle:BTC:1m`, `activeAssetCtx:BTC`, `user:0x…`,
 //! `orderUpdates:0x…`, `userNonFundingLedgerUpdates:0x…`.
@@ -12,15 +12,15 @@ use crate::ws::manager::HyperliquidSubscription;
 use guilder_abstraction::{
     GetMarketData, Provenance, TRADING_YAML_SHA256, TRADING_YAML_VERSION,
 };
-use guilder_hal::{GuilderClient, HalConfig, VenueHooks};
+use guilder_middleware::{GuilderClient, MiddlewareConfig, VenueHooks};
 use tokio::sync::broadcast;
 
-/// BSP config for the Hyperliquid venue. No defaults: HAL config is
+/// BSP config for the Hyperliquid venue. No defaults: middleware config is
 /// required and validated at construction (boot fail, never synthesized).
 #[derive(Clone, Debug)]
 pub struct HyperliquidVenueConfig {
     pub network: HyperliquidNetwork,
-    pub hal: HalConfig,
+    pub middleware: MiddlewareConfig,
 }
 
 /// Provenance of this hand-written client against trading.yaml 0.2.0.
@@ -40,11 +40,11 @@ pub fn hyperliquid_provenance() -> Provenance {
 /// One facade: REST and WS are separate client instances inside it.
 pub fn hyperliquid_guilder_client(
     config: HyperliquidVenueConfig,
-) -> Result<GuilderClient<HyperliquidClient, HyperliquidClient>, guilder_hal::FacadeError> {
+) -> Result<GuilderClient<HyperliquidClient, HyperliquidClient>, guilder_middleware::FacadeError> {
     GuilderClient::new(
         HyperliquidClient::with_network(config.network),
         HyperliquidClient::with_network(config.network),
-        config.hal,
+        config.middleware,
         hyperliquid_provenance(),
     )
 }
@@ -170,7 +170,7 @@ mod tests {
     fn config() -> HyperliquidVenueConfig {
         HyperliquidVenueConfig {
             network: HyperliquidNetwork::Testnet,
-            hal: HalConfig::new(5_000, vec![0, 1_000, 5_000], 1024, BackpressurePolicy::Lossless)
+            middleware: MiddlewareConfig::new(5_000, vec![0, 1_000, 5_000], 1024, BackpressurePolicy::Lossless)
                 .unwrap(),
         }
     }

@@ -1,4 +1,4 @@
-use crate::{BackpressurePolicy, HalConfigError};
+use crate::{BackpressurePolicy, MiddlewareConfigError};
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,9 +23,9 @@ pub struct BoundedQueue<T> {
 }
 
 impl<T> BoundedQueue<T> {
-    pub fn new(capacity: usize, policy: BackpressurePolicy) -> Result<Self, HalConfigError> {
+    pub fn new(capacity: usize, policy: BackpressurePolicy) -> Result<Self, MiddlewareConfigError> {
         if capacity == 0 {
-            return Err(HalConfigError::CapacityZero("bounded queue"));
+            return Err(MiddlewareConfigError::CapacityZero("bounded queue"));
         }
         Ok(Self {
             capacity,
@@ -139,7 +139,7 @@ mod tests {
     fn zero_capacity_is_err() {
         assert_eq!(
             BoundedQueue::<u8>::new(0, BackpressurePolicy::Coalescible).unwrap_err(),
-            HalConfigError::CapacityZero("bounded queue")
+            MiddlewareConfigError::CapacityZero("bounded queue")
         );
     }
 }

@@ -1,4 +1,4 @@
-use crate::HalConfigError;
+use crate::MiddlewareConfigError;
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 
@@ -24,9 +24,9 @@ pub struct DedupWindow<K: Eq + Hash + Clone> {
 }
 
 impl<K: Eq + Hash + Clone> DedupWindow<K> {
-    pub fn new(capacity: usize) -> Result<Self, HalConfigError> {
+    pub fn new(capacity: usize) -> Result<Self, MiddlewareConfigError> {
         if capacity == 0 {
-            return Err(HalConfigError::CapacityZero("dedup window"));
+            return Err(MiddlewareConfigError::CapacityZero("dedup window"));
         }
         Ok(Self {
             capacity,
@@ -120,7 +120,7 @@ mod tests {
     fn zero_capacity_is_err() {
         assert_eq!(
             DedupWindow::<u8>::new(0).unwrap_err(),
-            HalConfigError::CapacityZero("dedup window")
+            MiddlewareConfigError::CapacityZero("dedup window")
         );
     }
 }

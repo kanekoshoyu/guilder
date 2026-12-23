@@ -1,4 +1,4 @@
-use crate::HalConfigError;
+use crate::MiddlewareConfigError;
 
 /// Deterministic fixed reconnect schedule from config. No exponential
 /// backoff folklore, no jitter: attempt `n` waits
@@ -12,12 +12,12 @@ pub struct ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    pub fn new(schedule_ms: Vec<i64>) -> Result<Self, HalConfigError> {
+    pub fn new(schedule_ms: Vec<i64>) -> Result<Self, MiddlewareConfigError> {
         if schedule_ms.is_empty() {
-            return Err(HalConfigError::ReconnectDelaysEmpty);
+            return Err(MiddlewareConfigError::ReconnectDelaysEmpty);
         }
         if let Some(&bad) = schedule_ms.iter().find(|&&d| d < 0) {
-            return Err(HalConfigError::ReconnectDelayNegative(bad));
+            return Err(MiddlewareConfigError::ReconnectDelayNegative(bad));
         }
         Ok(Self {
             schedule_ms,
@@ -79,11 +79,11 @@ mod tests {
     fn invalid_schedule_is_err() {
         assert_eq!(
             ReconnectPolicy::new(vec![]).unwrap_err(),
-            HalConfigError::ReconnectDelaysEmpty
+            MiddlewareConfigError::ReconnectDelaysEmpty
         );
         assert_eq!(
             ReconnectPolicy::new(vec![-1]).unwrap_err(),
-            HalConfigError::ReconnectDelayNegative(-1)
+            MiddlewareConfigError::ReconnectDelayNegative(-1)
         );
         assert!(ReconnectPolicy::new(vec![0]).is_ok());
     }
