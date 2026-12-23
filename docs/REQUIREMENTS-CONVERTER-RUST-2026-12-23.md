@@ -35,10 +35,11 @@ spec validation, determinism and fail-closed rules carry over.
 - CONV-RS-3.1 Consts `SPEC_VERSION` / `SPEC_SHA256` /
   `CONVERTER_VERSION` / `OPERATION_COUNT` in `src/lib.rs`; constructor
   verifies a pinned expected sha256 and fails closed on mismatch.
-- CONV-RS-3.2 Signing/auth/WS lifecycle are NOT generated; generated
+- CONV-RS-3.2 Signing/auth lifecycle are NOT generated; generated
   client exposes an auth header hook only (`AuthHeaderHook`).
-  WebSocket and venue signing (e.g. Hyperliquid EIP-712 body signing)
-  stay outside the generated crate — honest gap, not faked.
+  Venue signing (e.g. Hyperliquid EIP-712 body signing) stays
+  outside the generated crate — honest gap, not faked. WebSocket
+  generation added later as Stage 5 (CONV-RS-5.x) below.
 - CONV-RS-3.3 `base_url` is required and explicit; the generated
   client never defaults to a mainnet endpoint. Empty = error.
 - CONV-RS-3.4 Enum handling tolerant: unknown values never crash
@@ -66,6 +67,39 @@ spec validation, determinism and fail-closed rules carry over.
   only and must not be run; ONE PR for his review, no merge.
   Workers produce local commits only; simple testing scripts over
   ceremony.
+
+## Stage 5 — AsyncAPI WebSocket generation (2026-12-23, WS diagnosis:
+## spec OK, converter missing, public subscribe needs no auth)
+- CONV-RS-5.1 `--ws-spec <asyncapi.yaml>` (Rust target only) parses
+  AsyncAPI 3 servers/channels/messages; invalid spec (non-3.x,
+  missing info.version/channels, dangling/external `$ref`, no
+  subscribe channel, helper collision, bad/templated server) =
+  fail-closed, no output. Subscribe channel = message payload with
+  `method` enum containing `subscribe` + `subscription` object;
+  subscription `type` from the subscription schema's type enum,
+  channel address as fallback.
+- CONV-RS-5.2 Generates `src/ws.rs` + `pub mod ws;` in the same
+  crate: provenance `WS_SPEC_VERSION` / `WS_SPEC_SHA256` /
+  `WS_CHANNEL_COUNT` / `WS_CHANNELS`, `WS_SERVER_*` consts from spec
+  servers (explicit caller choice, never a connect default),
+  `WsClient::connect(ws_url, pinned_ws_sha256)` fail-closed on pin
+  mismatch / empty URL, generic `subscribe`/`unsubscribe`, one
+  `subscribe_<channel>`/`unsubscribe_<channel>` helper per subscribe
+  channel, `next_event()` raw JSON passthrough (`Ok(None)` on
+  server close), `ping()` when the spec models ping. Typed payload
+  structs NOT generated in v1 (raw `serde_json::Value`, as REST).
+- CONV-RS-5.3 WS runtime deps only when `--ws-spec` given:
+  `tokio-tungstenite` 0.29 (rustls webpki roots, matching repo
+  `client/` version) + `futures-util` + `tokio` (net/io-util).
+  tokio-tungstenite ignores proxy env, so connect tunnels via HTTP
+  CONNECT when `HTTPS_PROXY`/`HTTP_PROXY` is set (honouring
+  `NO_PROXY`), direct otherwise. Reconnect/resync/subscription
+  budget lifecycle is above the generated client, not generated.
+- CONV-RS-5.4 Hyperliquid proof: regenerated from REST spec +
+  `asset/hyperliquid_ws_asyncapi.yaml` (30 channels, 27 subscribe
+  helpers); gate = converter tests + cargo check/clippy/fmt; live
+  proof = public read-only BTC `l2Book` on testnet WS only
+  (`examples/ws-l2book.rs`, no keys/signing/orders/mainnet).
 
 ## Not wanted
 - No HAL/middleware terminology or layer. No hand-edited generated

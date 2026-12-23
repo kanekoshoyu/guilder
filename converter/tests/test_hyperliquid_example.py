@@ -1,10 +1,12 @@
-"""Proof on the generated Hyperliquid Rust crate (CONV-RS-4.1).
+"""Proof on the generated Hyperliquid Rust crate (CONV-RS-4.1/5.4).
 
 Checks provenance and one async method per operationId in
 converter/examples/hyperliquid/rust/. The spec models 3 operations
 (POST /info, /exchange, /core); /info request types are
-body-discriminated, not separate operations. No network here; the
-live read-only /info proof is run separately (CONV-RS-4.3).
+body-discriminated, not separate operations. The AsyncAPI WS spec
+models 30 channels (27 subscribe + subscriptionResponse/post/ping).
+No network here; the live read-only /info and l2Book proofs are run
+separately (CONV-RS-4.3/5.4).
 """
 
 import unittest
@@ -21,11 +23,21 @@ EXPECTED_SPEC_SHA256 = (
     "0df8bd8fb8f84deca98b736594d6756b452712dcf13ed9d3a3c64c6411ed2bbc"
 )
 
+# Hyperliquid WS asset spec at generation time:
+# ~/workspace/exchange-collection-collector/asset/hyperliquid_ws_asyncapi.yaml
+EXPECTED_WS_CHANNELS = 30
+EXPECTED_WS_SUBSCRIBE_CHANNELS = 27
+EXPECTED_WS_SPEC_VERSION = "2.1.0"
+EXPECTED_WS_SPEC_SHA256 = (
+    "937b5e01e233772768bbb706e43e4ad82f44d15a8595a41adc4eee12139e8bef"
+)
+
 
 class HyperliquidExampleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.lib = (RUST_EXAMPLE / "src" / "lib.rs").read_text()
+        cls.ws = (RUST_EXAMPLE / "src" / "ws.rs").read_text()
         cls.cargo = (RUST_EXAMPLE / "Cargo.toml").read_text()
 
     def test_crate_identity(self):
@@ -59,6 +71,33 @@ class HyperliquidExampleTests(unittest.TestCase):
         self.assertNotIn("api.hyperliquid.xyz", self.lib)
         self.assertIn("Error::EmptyBaseUrl", self.lib)
         self.assertIn("pub type AuthHeaderHook", self.lib)
+
+    def test_ws_module_provenance_and_helpers(self):
+        self.assertIn("pub mod ws;", self.lib)
+        self.assertIn("DO NOT EDIT", self.ws)
+        self.assertIn(
+            f'pub const WS_SPEC_VERSION: &str = '
+            f'"{EXPECTED_WS_SPEC_VERSION}";', self.ws)
+        self.assertIn(
+            f'pub const WS_SPEC_SHA256: &str = '
+            f'"{EXPECTED_WS_SPEC_SHA256}";', self.ws)
+        self.assertIn(
+            f"pub const WS_CHANNEL_COUNT: usize = {EXPECTED_WS_CHANNELS};",
+            self.ws)
+        self.assertEqual(self.ws.count("pub async fn subscribe_"),
+                         EXPECTED_WS_SUBSCRIBE_CHANNELS)
+        self.assertEqual(self.ws.count("pub async fn unsubscribe_"),
+                         EXPECTED_WS_SUBSCRIBE_CHANNELS)
+        self.assertIn("pub async fn subscribe_l2_book(", self.ws)
+        self.assertIn("pub async fn ping(", self.ws)
+        self.assertIn("pub async fn next_event(", self.ws)
+        # Server consts are explicit choices, never a connect default.
+        self.assertIn(
+            'pub const WS_SERVER_DEVELOPMENT: &str = '
+            '"wss://api.hyperliquid-testnet.xyz/ws";', self.ws)
+        self.assertIn("WsError::EmptyWsUrl", self.ws)
+        self.assertIn("tokio-tungstenite", self.cargo)
+        self.assertIn("futures-util", self.cargo)
 
 
 if __name__ == "__main__":
