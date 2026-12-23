@@ -50,10 +50,12 @@ The engine feature pulls in heavier async dependencies (`tokio`, `futures`, `tok
 
 ## guilder-client-*
 
-One crate per exchange. Each client struct implements the abstraction traits against the exchange's real REST + WebSocket APIs.
+**No middleware layer** (Mister Sho, 2026-12-23): `guilder-hal`, `guilder-middleware` and `guilder-client-hyperliquid` are deleted from crates.io and obliterated from the project — do not republish or recreate them. Above = `guilder-abstraction` (+ `guilder-core`); below = each exchange implements the abstraction **directly**, using the exchange-collection **generated** client underneath — hand-writing the under-layer client is wrong: the exchange-collection generator produces it (e.g. Hyperliquid), that generated client is published to crates.io for version management, and the Guilder client simply connects the upstream abstraction to that generated client — implement the abstraction trait directly on/for the generated client, pull it in, no wrapping layer-on-layer. There is no shared middleware/facade/hooks layer in between; reconnect/dedup/resync, where needed, live inside each exchange client itself.
+
+One crate per exchange. Each client struct implements the abstraction traits directly against the exchange's real REST + WebSocket APIs, using the exchange-collection **generated** client underneath — hand-writing the under-layer client is wrong: the exchange-collection generator produces it (e.g. Hyperliquid), that generated client is published to crates.io for version management, and the Guilder client simply connects the upstream abstraction to that generated client — implement the abstraction trait directly on/for the generated client, pull it in, no wrapping layer-on-layer. (The Hyperliquid crate is rebuilt on the generated client — crates.io copy deleted 2026-12-23, not republished; generated client consumed by path dep until publish approval.)
 
 - Clients depend on `guilder-abstraction` for trait definitions.
-- Clients own reconnection logic — WebSocket streams auto-reconnect so consumers see a logically persistent stream.
+- Clients own reconnection/dedup/resync logic themselves — there is no shared middleware layer. WebSocket streams auto-reconnect so consumers see a logically persistent stream.
 - Codegen produces a template crate (`guilder-client-template/`) with all methods stubbed as `unimplemented!()`.
 
 ## Dependency direction

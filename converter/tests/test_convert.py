@@ -161,7 +161,7 @@ class DeterminismTests(unittest.TestCase):
         for text in (py, go):
             self.assertIn("2.1.0", text)
             self.assertIn(SHA, text)
-            self.assertIn("0.1.0", text)
+            self.assertIn(convert.CONVERTER_VERSION, text)
             self.assertIn("DO NOT EDIT", text)
 
 
@@ -256,14 +256,82 @@ class GeneratedGoTests(unittest.TestCase):
         self.assertIn("json.RawMessage", self.go)
 
 
+class GeneratedRustTests(unittest.TestCase):
+    def setUp(self):
+        self.crate = convert.generate_rust_crate(
+            base_spec(), SHA, "exchange-collection-demo", "0.1.0")
+        self.lib = self.crate["src/lib.rs"]
+        self.cargo = self.crate["Cargo.toml"]
+
+    def test_publishable_crate_shape(self):
+        self.assertEqual(set(self.crate),
+                         {"Cargo.toml", "src/lib.rs", "src/models.rs"})
+        self.assertIn('name = "exchange-collection-demo"', self.cargo)
+        self.assertIn('version = "0.1.0"', self.cargo)
+        self.assertIn('license = "MIT"', self.cargo)
+        self.assertIn("reqwest", self.cargo)
+        self.assertIn("serde_json", self.cargo)
+        self.assertIn("[workspace]", self.cargo)  # standalone, publishable
+        self.assertIn("DO NOT EDIT", self.cargo)
+        self.assertIn("DO NOT EDIT", self.lib)
+
+    def test_provenance_consts_and_pin_fail_closed(self):
+        self.assertIn('pub const SPEC_VERSION: &str = "2.1.0";', self.lib)
+        self.assertIn(f'pub const SPEC_SHA256: &str = "{SHA}";', self.lib)
+        self.assertIn(
+            f'pub const CONVERTER_VERSION: &str = '
+            f'"{convert.CONVERTER_VERSION}";', self.lib)
+        self.assertIn("pub const OPERATION_COUNT: usize = 3;", self.lib)
+        self.assertIn("expected != SPEC_SHA256", self.lib)
+        self.assertIn("Error::EmptyBaseUrl", self.lib)  # no mainnet default
+
+    def test_one_async_method_per_operation_typed_params(self):
+        self.assertIn("pub async fn get_thing(", self.lib)
+        self.assertIn("pub async fn update_thing(", self.lib)
+        self.assertIn("pub async fn status(&self)", self.lib)
+        self.assertIn("thing_id: String", self.lib)          # path, required
+        self.assertIn("verbose: Option<bool>", self.lib)     # optional query
+        self.assertIn("tag: Option<Vec<String>>", self.lib)  # array query
+        self.assertIn("from: Option<i64>", self.lib)         # int64 format
+        self.assertIn("authorization: Option<String>", self.lib)
+        self.assertIn("body: serde_json::Value", self.lib)   # required body
+        self.assertIn("Result<serde_json::Value, Error>", self.lib)
+
+    def test_auth_hook_and_raw_json_passthrough(self):
+        self.assertIn("pub type AuthHeaderHook", self.lib)
+        self.assertIn("with_auth_headers", self.lib)
+        self.assertIn("serde_json::from_str(&text)", self.lib)
+        self.assertIn("Error::Api", self.lib)
+
+    def test_helpers_emitted_only_when_used_no_dead_code(self):
+        self.assertIn("fn format_scalar", self.lib)
+        self.assertIn("fn percent_encode", self.lib)
+        no_params = base_spec()
+        no_params["paths"] = {"/status": no_params["paths"]["/status"]}
+        lib = convert.generate_rust_lib(no_params, SHA)
+        self.assertNotIn("fn format_scalar", lib)
+        self.assertNotIn("fn percent_encode", lib)
+
+    def test_deterministic_and_invalid_crate_name_fails_closed(self):
+        again = convert.generate_rust_crate(
+            base_spec(), SHA, "exchange-collection-demo", "0.1.0")
+        self.assertEqual(self.crate, again)
+        with self.assertRaisesRegex(convert.SpecError, "invalid Rust crate"):
+            convert.generate_rust_crate(base_spec(), SHA, "9bad name!")
+        with self.assertRaisesRegex(convert.SpecError, "invalid Rust crate"):
+            convert.generate_rust_crate(
+                base_spec(), SHA, "ok-name", "not-semver")
+
+
 class CliTests(unittest.TestCase):
-    def run_cli(self, spec_text, out):
+    def run_cli(self, spec_text, out, extra=()):
         with tempfile.TemporaryDirectory() as tmp:
             spec_path = Path(tmp) / "spec.yaml"
             spec_path.write_text(spec_text)
             return subprocess.run(
                 [sys.executable, str(CONVERTER_DIR / "convert.py"),
-                 str(spec_path), "--out", str(out), "--go-package", "demo"],
+                 str(spec_path), "--out", str(out), "--go-package", "demo",
+                 *extra],
                 capture_output=True, text=True)
 
     def test_cli_writes_both_languages_with_real_sha(self):
@@ -284,6 +352,30 @@ class CliTests(unittest.TestCase):
             proc = self.run_cli(json.dumps(spec), out)
             self.assertEqual(proc.returncode, 2)
             self.assertIn("missing operationId", proc.stderr)
+            self.assertFalse(out.exists())
+
+    def test_cli_rust_crate_writes_publishable_crate(self):
+        spec_text = json.dumps(base_spec())
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            proc = self.run_cli(spec_text, out, extra=(
+                "--languages", "rust",
+                "--rust-crate", "exchange-collection-demo"))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            sha = hashlib.sha256(spec_text.encode()).hexdigest()
+            lib = (out / "rust" / "src" / "lib.rs").read_text()
+            cargo = (out / "rust" / "Cargo.toml").read_text()
+            self.assertIn(sha, lib)
+            self.assertIn('name = "exchange-collection-demo"', cargo)
+            self.assertFalse((out / "go").exists())
+
+    def test_cli_rust_without_crate_name_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            proc = self.run_cli(json.dumps(base_spec()), out,
+                                extra=("--languages", "rust"))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--rust-crate", proc.stderr)
             self.assertFalse(out.exists())
 
 

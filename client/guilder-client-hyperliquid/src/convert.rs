@@ -1,16 +1,292 @@
-/// Inbound WebSocket messages from Hyperliquid.
-///
-/// Each variant maps to a server → client channel. The `InboundMessage` enum
-/// is parsed once in the actor; conversion to `guilder_abstraction` types
-/// happens via the `as_*` methods below.
-use crate::ws::parse_decimal;
+//! Conversion glue: generated-client raw JSON (`serde_json::Value`)
+//! -> guilder-abstraction types. This is the ONLY place venue wire
+//! shapes are decoded; when the converter emits typed payloads, the
+//! `decode` calls and raw structs here are the swap point and trait
+//! impls do not change.
 use guilder_abstraction::{
     AccountBalance, AssetContext, Deposit, Fill, FundingPayment, L2Level, L2Snapshot, Liquidation,
     OrderSide, OrderStatus, OrderUpdate, UserFill, Withdrawal,
 };
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::str::FromStr;
 
+/// Decode a raw generated-client response into a venue wire type.
+pub(crate) fn decode<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, String> {
+    if value.is_null() {
+        // Preserve old empty-body failure for non-Option targets;
+        // Option<T> targets decode null as None via from_value below
+        // only when T is Option -- serde handles that, so try first.
+        if let Ok(v) = serde_json::from_value::<T>(Value::Null) {
+            return Ok(v);
+        }
+        return Err("empty response body from Hyperliquid".to_string());
+    }
+    serde_json::from_value(value).map_err(|e| format!("deserialize error: {e}"))
+}
+
+// --- REST deserialization types ---
+
+#[derive(Deserialize)]
+pub(crate) struct MetaResponse {
+    pub(crate) universe: Vec<AssetInfo>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AssetInfo {
+    pub(crate) name: String,
+    #[serde(rename = "szDecimals")]
+    pub(crate) sz_decimals: i32,
+    #[serde(rename = "isDelisted", default)]
+    pub(crate) is_delisted: bool,
+    #[serde(rename = "maxLeverage", default)]
+    pub(crate) max_leverage: i32,
+    #[serde(rename = "onlyIsolated", default)]
+    pub(crate) only_isolated: bool,
+}
+
+/// One venue universe entry (extension for the single-source
+/// indexer): everything order placement needs from `meta`,
+/// including the asset index that was previously hidden inside
+/// the client. Delisted entries are returned labelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniverseEntry {
+    pub name: String,
+    pub asset_index: usize,
+    pub sz_decimals: i32,
+    pub max_leverage: i32,
+    pub only_isolated: bool,
+    pub is_delisted: bool,
+}
+
+pub(crate) type MetaAndAssetCtxsResponse = (MetaResponse, Vec<RestAssetCtx>);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct RestAssetCtx {
+    pub(crate) open_interest: String,
+    pub(crate) funding: String,
+    pub(crate) mark_px: String,
+    pub(crate) day_ntl_vlm: String,
+    pub(crate) mid_px: Option<String>,
+    pub(crate) oracle_px: Option<String>,
+    pub(crate) premium: Option<String>,
+    pub(crate) prev_day_px: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct ClearinghouseStateResponse {
+    pub(crate) margin_summary: MarginSummary,
+    /// Hyperliquid's `withdrawable` already nets out margin used by open
+    /// positions AND resting orders. It is the only venue field that reflects
+    /// order margin; `totalMarginUsed` covers positions only.
+    #[serde(default)]
+    pub(crate) withdrawable: Option<String>,
+    /// Maintenance margin requirement (venue `crossMaintenanceMarginUsed`).
+    #[serde(default)]
+    pub(crate) cross_maintenance_margin_used: Option<String>,
+    pub(crate) asset_positions: Vec<AssetPosition>,
+}
+
+/// Kept for get_positions compatibility; margin_summary fields are unused since get_collateral was removed.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) struct MarginSummary {
+    pub(crate) account_value: String,
+    #[serde(default)]
+    pub(crate) total_ntl_pos: Option<String>,
+    #[serde(default)]
+    pub(crate) total_raw_usd: Option<String>,
+    #[serde(default)]
+    pub(crate) total_margin_used: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AssetPosition {
+    pub(crate) position: PositionDetail,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PositionDetail {
+    pub(crate) coin: String,
+    /// positive = long, negative = short
+    pub(crate) szi: String,
+    pub(crate) entry_px: Option<String>,
+    /// Venue-authoritative unrealized PnL (HL reports it per position).
+    #[serde(default)]
+    pub(crate) unrealized_pnl: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestOpenOrder {
+    pub(crate) coin: String,
+    pub(crate) side: String,
+    pub(crate) limit_px: String,
+    pub(crate) sz: String,
+    pub(crate) oid: i64,
+    pub(crate) orig_sz: String,
+    pub(crate) cloid: Option<String>,
+}
+
+// predictedFundings response: Vec<(coin, Vec<(venue, entry_or_null)>)>
+// The API returns null for venues that don't list the coin.
+pub(crate) type PredictedFundingsResponse = Vec<(String, Vec<(String, Option<PredictedFundingEntry>)>)>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PredictedFundingEntry {
+    pub(crate) funding_rate: String,
+    pub(crate) next_funding_time: i64,
+}
+
+// --- Helpers ---
+
+/// spotClearinghouseState response. The maintenance map is ABSENT on
+/// testnet (field only exists on mainnet) — default = empty map = zero
+/// maintenance impact on every token (caught live 2026-09-26: every
+/// testnet get_balance failed `missing field` and equity read as 0).
+#[derive(Deserialize)]
+pub(crate) struct SpotStateResponse {
+    pub balances: Vec<SpotBalance>,
+    #[serde(default, rename = "tokenToAvailableAfterMaintenance")]
+    pub token_to_available_after_maintenance: Vec<(i32, String)>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SpotBalance {
+    pub coin: String,
+    pub total: String,
+    pub hold: String,
+    #[serde(default)]
+    pub token: Option<i32>,
+    #[serde(default)]
+    #[serde(rename = "entryNtl")]
+    #[allow(dead_code)]
+    pub entry_ntl: Option<String>,
+}
+
+/// Map a parsed SPOT state (spotClearinghouseState) into account balances.
+/// Pure — unit-tested against both the mainnet shape (maintenance map
+/// present) and the testnet shape (absent).
+pub(crate) fn map_spot_state(
+    state: SpotStateResponse,
+    perp_margin_used: Option<Decimal>,
+) -> Result<Vec<guilder_abstraction::AccountBalance>, String> {
+    // Build a safe lookup map from token ID → available after maintenance.
+    // Not every token appears in the map — absence means zero maintenance impact.
+    let safe_map: HashMap<i32, Decimal> = state
+        .token_to_available_after_maintenance
+        .into_iter()
+        .filter_map(|(token_id, value)| parse_decimal(&value).map(|v| (token_id, v)))
+        .collect();
+
+    state
+        .balances
+        .into_iter()
+        .map(|balance| {
+            let equity =
+                parse_decimal(&balance.total).ok_or_else(|| "invalid total balance".to_string())?;
+            let hold =
+                parse_decimal(&balance.hold).ok_or_else(|| "invalid hold balance".to_string())?;
+            let free = equity - hold;
+
+            let safe = balance
+                .token
+                .and_then(|token_id| safe_map.get(&token_id).copied());
+            let usable = match safe {
+                Some(s) => std::cmp::min(free, s),
+                None => free,
+            };
+            let maintenance = safe.map(|s| equity - s);
+
+            // margin_used is account-level (perp side); only populate on USDC.
+            let margin_used = if balance.coin == "USDC" {
+                perp_margin_used
+            } else {
+                None
+            };
+
+            Ok(guilder_abstraction::AccountBalance {
+                token: balance.coin,
+                equity,
+                free,
+                safe,
+                usable,
+                hold,
+                margin_used,
+                maintenance,
+                settled_usd: None,
+            })
+        })
+        .collect()
+}
+
+/// Map the PERP margin account (clearinghouseState) into the trading USDC
+/// balance row. Under Hyperliquid's manual-account model spot and futures
+/// are SEPARATE ledgers — futures trading sizes from THIS account:
+/// equity = accountValue, free/usable = accountValue - totalMarginUsed.
+pub(crate) fn map_perp_state(
+    state: ClearinghouseStateResponse,
+) -> Result<guilder_abstraction::AccountBalance, String> {
+    let equity = parse_decimal(&state.margin_summary.account_value)
+        .ok_or_else(|| "invalid accountValue".to_string())?;
+    let margin_used = state
+        .margin_summary
+        .total_margin_used
+        .as_deref()
+        .and_then(parse_decimal)
+        .unwrap_or(Decimal::ZERO);
+    let free = state
+        .withdrawable
+        .as_deref()
+        .and_then(parse_decimal)
+        .unwrap_or_else(|| equity - margin_used);
+    // `withdrawable` nets positions + resting-order margin; the remainder is
+    // hold (typically order margin). Clamp at zero for rounding noise.
+    let hold = (equity - free - margin_used).max(Decimal::ZERO);
+    // settled cash = accountValue − Σ uPnL(assetPositions) — the accounting
+    // basis. NOT marginSummary.totalRawUsd: that field is the LIQUIDATION
+    // basis (accountValue − notional), not cash (albatross #114 live:
+    // anchoring on it produced a −119 equity, delta tracking the notional).
+    let venue_upnl: Decimal = state
+        .asset_positions
+        .iter()
+        .filter_map(|ap| ap.position.unrealized_pnl.as_deref().and_then(parse_decimal))
+        .sum();
+    let settled_usd = Some(equity - venue_upnl);
+    Ok(guilder_abstraction::AccountBalance {
+        token: crate::PERP_LEDGER_TOKEN.to_string(),
+        equity,
+        free,
+        safe: None,
+        usable: free,
+        hold,
+        margin_used: Some(margin_used),
+        maintenance: Some(
+            state
+                .cross_maintenance_margin_used
+                .as_deref()
+                .and_then(parse_decimal)
+                .unwrap_or(Decimal::ZERO),
+        ),
+        settled_usd,
+    })
+}
+
+pub(crate) fn parse_decimal(s: &str) -> Option<Decimal> {
+    Decimal::from_str(s).ok()
+}
+
+
+// --- WS inbound conversion (raw generated WsClient events) ---
 // ---------------------------------------------------------------------------
 // Raw payload structs (deserialization only)
 // ---------------------------------------------------------------------------
@@ -594,6 +870,14 @@ impl HyperliquidWsInboundMessage {
     }
 }
 
+/// Parse one raw generated-WS event (`Value`) into the typed inbound
+/// message. Non-envelope frames become `Unknown`, never a crash.
+pub(crate) fn inbound_from_value(value: Value) -> Result<HyperliquidWsInboundMessage, String> {
+    let env: HyperliquidWsEnvelope =
+        serde_json::from_value(value).map_err(|e| format!("invalid envelope: {e}"))?;
+    HyperliquidWsInboundMessage::try_from(env).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,3 +923,4 @@ mod tests {
         assert_eq!(candle.trades, 99);
     }
 }
+

@@ -1,0 +1,49 @@
+name: publish exchange-collection-hyperliquid
+
+# Generated crate (converter/examples/hyperliquid/rust) — DO NOT EDIT by
+# hand; regenerate with converter/convert.py --rust-crate
+# exchange-collection-hyperliquid.
+# Mister Sho 2026-12-23 18:22: do NOT publish to crates.io yet.
+# workflow_dispatch ONLY, do not run until he says so. ONE PR for his
+# review, no merge (CONV-RS-4.4).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: verify version not already published
+        working-directory: converter/examples/hyperliquid/rust
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+          echo "publishing version: $VERSION"
+          if curl -s -A 'guilder-release' https://crates.io/api/v1/crates/exchange-collection-hyperliquid | grep -q "\"num\":.*\"$VERSION\""; then
+            echo "version $VERSION already on crates.io — nothing to do"
+            exit 1
+          fi
+
+      - name: gate check clippy fmt
+        working-directory: converter/examples/hyperliquid/rust
+        run: |
+          cargo check
+          cargo clippy -- -D warnings
+          cargo fmt --check
+
+      - name: dry-run package build
+        working-directory: converter/examples/hyperliquid/rust
+        run: cargo publish --dry-run --allow-dirty
+
+      - name: publish to crates.io
+        working-directory: converter/examples/hyperliquid/rust
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

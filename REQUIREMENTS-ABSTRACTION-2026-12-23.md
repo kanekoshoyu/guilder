@@ -1,3 +1,5 @@
+> **Superseded 2026-12-23 (Mister Sho):** no middleware layer — guilder-hal/guilder-middleware/guilder-client-hyperliquid deleted from crates.io and obliterated; above = abstraction (+core), below = each exchange implements abstraction directly using the exchange-collection generated client. ABS-7/8/9 below are historical.
+
 # Guilder Abstraction Rewrite — Requirements (2026-12-23, Mister Sho: abstraction first, before swarm/Lighter)
 Direction fixed: trading.yaml only source; middleware once, config modes per venue; core = logical streams, most strategies core-direct; one GuilderClient facade, REST/WS separate inside; provenance version+hash fail-closed; HL no exemption later, NO client swarm in this wave. BNG/LSQ separate, never mix. Strategy research = backtest only (not this wave).
 - ABS-1 trading.yaml versioned: metadata{version:0.2.0}; codegen emits TRADING_YAML_VERSION + TRADING_YAML_SHA256 (content hash) consts in generated crate; generated crate version 0.2.0; regen diff empty after.

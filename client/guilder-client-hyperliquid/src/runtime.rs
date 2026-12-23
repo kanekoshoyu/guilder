@@ -1,12 +1,21 @@
-use super::inbound::HyperliquidWsSubscriptionResponse;
-use super::transport::{HyperliquidWs, WsTransport};
-use super::{HyperliquidWsInboundMessage, HyperliquidWsOutboundMessage};
+//! Venue WS runtime: reconnect / heartbeat / idle watchdog /
+//! resync-by-replay / subscription refcount+fanout / bounded
+//! broadcast backpressure (lagged receivers get an explicit error,
+//! never silent loss) / send pacing. Transport is ONLY the
+//! generated `exchange_collection_hyperliquid::ws::WsClient`
+//! (connect/subscribe_*/ping/next_event/close); no handwritten
+//! tungstenite transport remains. One manager = one generated WS
+//! connection, multiplexing subscriptions (HL 1000-topic budget is
+//! per connection set, so per-subscription connections would blow it).
+use crate::convert::{
+    inbound_from_value, HyperliquidWsInboundMessage, HyperliquidWsSubscriptionResponse,
+};
+use exchange_collection_hyperliquid::ws::{WsClient, WS_SPEC_SHA256};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{self, Duration as TokioDuration};
 use tracing::{debug, warn};
-
-use std::collections::HashMap;
 
 const HEARTBEAT_INTERVAL: TokioDuration = TokioDuration::from_secs(25);
 const IDLE_WATCHDOG_INTERVAL: TokioDuration = TokioDuration::from_secs(5);
@@ -46,48 +55,46 @@ impl HyperliquidSubscription {
         }
     }
 
-    pub(crate) fn subscribe_message(&self) -> HyperliquidWsOutboundMessage {
-        match self {
-            Self::L2Book { coin, n_sig_figs } => {
-                HyperliquidWsOutboundMessage::SubscribeL2Book {
-                    coin: coin.clone(),
-                    n_sig_figs: *n_sig_figs,
-                }
+    /// Subscribe via the generated per-channel helper (type pinned
+    /// from spec), except user-events: the generated helper pins
+    /// type `userEvents` while the live venue wire type is `user`
+    /// (handwritten client, live-proven) -- spec/converter gap, so
+    /// that one goes through generated generic `subscribe` with the
+    /// correct payload until the spec is fixed.
+    pub(crate) async fn subscribe_on(&self, ws: &mut WsClient) -> Result<(), String> {
+        let payload = self.subscription_payload();
+        // Typed helpers require the pinned `type` field in the model.
+        let arg = payload.clone();
+        let r = match self {
+            Self::L2Book { .. } => ws.subscribe_l2_book(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::Trades { .. } => ws.subscribe_trades(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::Candle { .. } => ws.subscribe_candle(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::ActiveAssetCtx { .. } => ws.subscribe_active_asset_ctx(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::UserEvents { .. } => ws.subscribe(payload).await,
+            Self::OrderUpdates { .. } => ws.subscribe_order_updates(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::NonFundingLedger { .. } => {
+                ws.subscribe_user_non_funding_ledger_updates(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await
             }
-            Self::Trades { coin } => {
-                HyperliquidWsOutboundMessage::SubscribeTrades { coin: coin.clone() }
-            }
-            Self::Candle { coin, interval } => {
-                HyperliquidWsOutboundMessage::SubscribeCandle {
-                    coin: coin.clone(),
-                    interval: interval.clone(),
-                }
-            }
-            Self::ActiveAssetCtx { coin } => {
-                HyperliquidWsOutboundMessage::SubscribeActiveAssetCtx { coin: coin.clone() }
-            }
-            Self::UserEvents { user_addr } => {
-                HyperliquidWsOutboundMessage::SubscribeUserEvents {
-                    user_addr: user_addr.clone(),
-                }
-            }
-            Self::OrderUpdates { user_addr } => {
-                HyperliquidWsOutboundMessage::SubscribeOrderUpdates {
-                    user_addr: user_addr.clone(),
-                }
-            }
-            Self::NonFundingLedger { user_addr } => {
-                HyperliquidWsOutboundMessage::SubcribeNonFundingLedger {
-                    user_addr: user_addr.clone(),
-                }
-            }
-        }
+        };
+        r.map_err(|e| e.to_string())
     }
 
-    pub(crate) fn unsubscribe_message(&self) -> HyperliquidWsOutboundMessage {
-        HyperliquidWsOutboundMessage::Unsubscribe {
-            subscription: self.subscription_payload(),
-        }
+    pub(crate) async fn unsubscribe_on(&self, ws: &mut WsClient) -> Result<(), String> {
+        let payload = self.subscription_payload();
+        let mut arg = payload.clone();
+        if let Some(obj) = arg.as_object_mut() { obj.remove("type"); }
+        let r = match self {
+            Self::L2Book { .. } => ws.unsubscribe_l2_book(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::Trades { .. } => ws.unsubscribe_trades(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::Candle { .. } => ws.unsubscribe_candle(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::ActiveAssetCtx { .. } => ws.unsubscribe_active_asset_ctx(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::UserEvents { .. } => ws.unsubscribe(payload).await,
+            Self::OrderUpdates { .. } => ws.unsubscribe_order_updates(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await,
+            Self::NonFundingLedger { .. } => {
+                ws.unsubscribe_user_non_funding_ledger_updates(serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?).await
+            }
+        };
+        r.map_err(|e| e.to_string())
     }
 
     fn subscription_payload(&self) -> serde_json::Value {
@@ -263,7 +270,7 @@ impl HyperliquidWsManager {
     pub(crate) fn new(
         user_addr: Option<String>,
         send_limiter: WsSendRateLimiter,
-        ws_url: &'static str,
+        ws_url: String,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         tokio::spawn(run_manager(cmd_rx, user_addr, send_limiter, ws_url));
@@ -334,9 +341,9 @@ async fn run_manager(
     mut cmd_rx: mpsc::UnboundedReceiver<ManagerCommand>,
     user_addr: Option<String>,
     send_limiter: WsSendRateLimiter,
-    ws_url: &'static str,
+    ws_url: String,
 ) {
-    let mut ws = HyperliquidWs::new(ws_url);
+    let mut ws: Option<WsClient> = None;
     let mut subscriptions: HashMap<HyperliquidSubscription, ManagedSubscription> = HashMap::new();
     // Coins recently unsubscribed — messages for these during grace period are silently dropped.
     let mut unsubscribed_coins: HashMap<String, Instant> = HashMap::new();
@@ -352,27 +359,33 @@ async fn run_manager(
             let Some(cmd) = cmd_rx.recv().await else {
                 return;
             };
-            handle_command(
+            if handle_command(
                 cmd,
                 &mut subscriptions,
                 &mut unsubscribed_coins,
                 &mut ws,
                 &send_limiter,
             )
-            .await;
+            .await
+            {
+                return;
+            }
         }
 
-        if let Err(err) = ws.connect().await {
-            debug!(error = ?err, "WS connect failed, backing off");
-            time::sleep(Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
-            continue;
+        match WsClient::connect(&ws_url, Some(WS_SPEC_SHA256)).await {
+            Ok(connected) => ws = Some(connected),
+            Err(err) => {
+                debug!(error = %err, "WS connect failed, backing off");
+                time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
+                continue;
+            }
         }
 
 
         if let Err(err) = replay_subscriptions(&mut ws, &subscriptions, &send_limiter).await {
             debug!(error = %err, "WS replay failed, reconnecting");
-            let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+            close_ws(&mut ws).await;
             time::sleep(Duration::from_secs(backoff_secs)).await;
             backoff_secs = (backoff_secs * 2).min(BACKOFF_MAX_SECS);
             continue;
@@ -389,27 +402,30 @@ async fn run_manager(
             tokio::select! {
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
-                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                        close_ws(&mut ws).await;
                         return;
                     };
-                    handle_command(
+                    if handle_command(
                         cmd,
                         &mut subscriptions,
                         &mut unsubscribed_coins,
                         &mut ws,
                         &send_limiter,
                     )
-                    .await;
+                    .await
+                    {
+                        return;
+                    }
                     if subscriptions.is_empty() {
-                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                        close_ws(&mut ws).await;
                         break;
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if let Err(err) = send_with_limit(&mut ws, HyperliquidWsOutboundMessage::Ping, &send_limiter).await {
+                    if let Err(err) = ping_ws(&mut ws, &send_limiter).await {
                         debug!(error = %err, "WS heartbeat failed, reconnecting");
                         fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                        close_ws(&mut ws).await;
                         break;
                     }
                 }
@@ -421,11 +437,11 @@ async fn run_manager(
                             "WS idle watchdog triggered, reconnecting"
                         );
                         fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                        close_ws(&mut ws).await;
                         break;
                     }
                 }
-                inbound = ws.recv() => {
+                inbound = next_inbound(&mut ws) => {
                     match inbound {
                         Some(Ok(HyperliquidWsInboundMessage::Pong)) => {
                             last_inbound_activity = Instant::now();
@@ -434,7 +450,7 @@ async fn run_manager(
                             last_inbound_activity = Instant::now();
                             if dispatch_message(&mut subscriptions, &unsubscribed_coins, &msg, user_addr.as_deref()) {
                                 fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                                let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                                close_ws(&mut ws).await;
                                 let delay = rejection_backoff(rejections);
                                 rejections = rejections.saturating_add(1);
                                 last_rejection = Some(Instant::now());
@@ -454,13 +470,13 @@ async fn run_manager(
                         Some(Err(err)) => {
                             debug!(error = %err, "WS recv error, reconnecting");
                             fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                            let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                            close_ws(&mut ws).await;
                             break;
                         }
                         None => {
                             debug!("WS stream ended, reconnecting");
                             fanout_error(&subscriptions, WS_RECONNECTING_MARKER.to_string());
-                            let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+                            close_ws(&mut ws).await;
                             break;
                         }
                     }
@@ -474,9 +490,9 @@ async fn handle_command(
     cmd: ManagerCommand,
     subscriptions: &mut HashMap<HyperliquidSubscription, ManagedSubscription>,
     unsubscribed_coins: &mut HashMap<String, Instant>,
-    ws: &mut HyperliquidWs,
+    ws: &mut Option<WsClient>,
     send_limiter: &WsSendRateLimiter,
-) {
+) -> bool {
     match cmd {
         ManagerCommand::Acquire {
             subscription,
@@ -485,7 +501,7 @@ async fn handle_command(
             if let Some(managed) = subscriptions.get_mut(&subscription) {
                 managed.ref_count += 1;
                 let _ = response_tx.send(managed.sender.subscribe());
-                return;
+                return false;
             }
 
             let (sender, receiver) = broadcast::channel(FANOUT_CAPACITY);
@@ -500,9 +516,9 @@ async fn handle_command(
             );
             let _ = response_tx.send(receiver);
 
-            if ws.is_connected() {
+            if let Some(ws) = ws.as_mut() {
                 if let Err(err) =
-                    send_with_limit(ws, subscription.subscribe_message(), send_limiter).await
+                    subscribe_with_limit(ws, &subscription, send_limiter).await
                 {
                     if let Some(managed) = subscriptions.get(&subscription) {
                         let _ = managed.sender.send(Err(format!(
@@ -531,9 +547,9 @@ async fn handle_command(
                 }
 
                 subscriptions.remove(&subscription);
-                if ws.is_connected() {
+                if let Some(ws) = ws.as_mut() {
                     if let Err(err) =
-                        send_with_limit(ws, subscription.unsubscribe_message(), send_limiter).await
+                        unsubscribe_with_limit(ws, &subscription, send_limiter).await
                     {
                         warn!(error = %err, subscription = ?subscription, "WS unsubscribe failed");
                     }
@@ -549,31 +565,71 @@ async fn handle_command(
                 }
                 let _ = managed.sender.send(Err(SHUTDOWN_MARKER.to_string()));
             }
-            if ws.is_connected() {
-                let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
-            }
+            close_ws(ws).await;
+            return true;
         }
     }
+    false
 }
 
 async fn replay_subscriptions(
-    ws: &mut HyperliquidWs,
+    ws: &mut Option<WsClient>,
     subscriptions: &HashMap<HyperliquidSubscription, ManagedSubscription>,
     send_limiter: &WsSendRateLimiter,
 ) -> Result<(), String> {
+    let ws = ws.as_mut().ok_or("websocket not connected")?;
     for subscription in subscriptions.keys() {
-        send_with_limit(ws, subscription.subscribe_message(), send_limiter).await?;
+        send_limiter.acquire().await?;
+        subscription.subscribe_on(ws).await?;
     }
     Ok(())
 }
 
-async fn send_with_limit(
-    ws: &mut HyperliquidWs,
-    msg: HyperliquidWsOutboundMessage,
+async fn subscribe_with_limit(
+    ws: &mut WsClient,
+    subscription: &HyperliquidSubscription,
     send_limiter: &WsSendRateLimiter,
 ) -> Result<(), String> {
     send_limiter.acquire().await?;
-    ws.send(msg).await.map_err(|e| e.to_string())
+    subscription.subscribe_on(ws).await
+}
+
+async fn unsubscribe_with_limit(
+    ws: &mut WsClient,
+    subscription: &HyperliquidSubscription,
+    send_limiter: &WsSendRateLimiter,
+) -> Result<(), String> {
+    send_limiter.acquire().await?;
+    subscription.unsubscribe_on(ws).await
+}
+
+async fn ping_ws(
+    ws: &mut Option<WsClient>,
+    send_limiter: &WsSendRateLimiter,
+) -> Result<(), String> {
+    send_limiter.acquire().await?;
+    let ws = ws.as_mut().ok_or("websocket not connected")?;
+    ws.ping().await.map_err(|e| e.to_string())
+}
+
+async fn close_ws(ws: &mut Option<WsClient>) {
+    if let Some(mut ws) = ws.take() {
+        let _ = time::timeout(Duration::from_secs(5), ws.close()).await;
+    }
+}
+
+/// Next typed inbound message from the generated WS client.
+/// `None` = connection ended/closed; parse failures are errors
+/// (manager reconnects), matching the old transport semantics.
+async fn next_inbound(
+    ws: &mut Option<WsClient>,
+) -> Option<Result<HyperliquidWsInboundMessage, String>> {
+    let ws = ws.as_mut()?;
+    match ws.next_event_raw().await {
+        Ok(Some(value)) => Some(inbound_from_value(value)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e.to_string())),
+    }
 }
 
 fn dispatch_message(
@@ -606,7 +662,7 @@ fn dispatch_message(
             let payload = data.to_string();
             let payload = if payload.len() > 300 {
                 let mut cut = String::from(&payload[..300]);
-                cut.push_str("…");
+                cut.push('…');
                 cut
             } else {
                 payload

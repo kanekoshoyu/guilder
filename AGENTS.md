@@ -8,9 +8,8 @@ Unopinionated multi-language cross-exchange crypto trading library in Rust.
 |---|---|---|
 | Abstraction | `abstraction/` | Trading traits defined in `trading.yaml`, auto-generated into Rust/Python/Go |
 | Codegen | `abstraction/codegen/` | Reads `trading.yaml` and generates trait code |
-| Middleware | `middleware/` | Shared middleware written once (dedup/sequence/heartbeat/reconnect/resync/backpressure), VenueHooks, GuilderClient facade. Not a hardware abstraction layer — STM32 was a thinking model only |
 | Core | `core/` | Common trading components (`orderbook/`, `account/`, `currency_pair`) built on abstraction |
-| Clients | `client/` | Exchange implementations (Binance, Hyperliquid) |
+| Clients | `client/` | Exchange implementations (Binance, Hyperliquid) — each implements the abstraction DIRECTLY, underneath = exchange-collection generator-produced client (published to crates.io for version management); Guilder client connects abstraction to it, trait directly on/for the generated client, no wrapping layer-on-layer; hand-written under-layer is wrong / not final. NO middleware layer: guilder-hal/guilder-middleware/guilder-client-hyperliquid deleted from crates.io 2026-12-23, obliterated, never republish/recreate (Mister Sho hard order) |
 
 ## How It Works
 

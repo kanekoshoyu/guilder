@@ -39,7 +39,7 @@ class LighterExampleTests(unittest.TestCase):
     def test_provenance(self):
         self.assertEqual(self.module.SPEC_VERSION, EXPECTED_SPEC_VERSION)
         self.assertEqual(self.module.SPEC_SHA256, EXPECTED_SPEC_SHA256)
-        self.assertEqual(self.module.CONVERTER_VERSION, "0.1.0")
+        self.assertEqual(self.module.CONVERTER_VERSION, "0.3.0")
         self.assertEqual(self.module.OPERATION_COUNT, EXPECTED_OPERATIONS)
 
     def test_one_method_per_operation(self):

@@ -1,3 +1,6 @@
+//! Venue budget accounting (REST weight + address quota).
+//! The generated client does not replace this: it has no weight
+//! model. Kept inside the venue client per guilder-venue-client skill.
 //! Rate limiters for the Hyperliquid REST API.
 //!
 //! ## IP-based (`RestRateLimiter`)

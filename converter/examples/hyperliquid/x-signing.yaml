@@ -1,0 +1,39 @@
+# Structured x-signing descriptor overlay for Hyperliquid.
+#
+# Why an overlay: the exchange-collection spec
+# (asset/hyperliquid_rest_openapi.yaml, spec 1.1.0) carries an
+# info.x-signing stub that is incomplete and partly wrong for
+# /exchange: {transport: wallet-body-signing, algorithms: [SLH-DSA],
+# mechanism: wallet-body-signing, scheme: null}. SLH-DSA is the
+# testnet-only /core scheme, not /exchange; the stub has no EIP-712
+# domain, no phantom-agent source strings, no msgpack action-hash
+# construction, no nonce/vault/expiresAfter layout, and no signature
+# format. info.x-auth prose mentions msgpack+EIP-712 but prose is not
+# machine-readable and the converter never invents signing from it.
+# Until the upstream spec carries this mapping as info.x-signing,
+# this overlay supplies it explicitly:
+#   convert.py ... --signing-descriptor x-signing.yaml
+# Values verified against the existing hand-written client
+# (client/guilder-client-hyperliquid: domain Exchange/1/1337/0x0,
+# Agent source mainnet "a" / testnet "b", known-answer digests).
+x-signing:
+  scheme: hyperliquid-eip712-msgpack-phantom-agent
+  domain:
+    name: Exchange
+    version: "1"
+    chain_id: 1337
+    verifying_contract: "0x0000000000000000000000000000000000000000"
+  agent:
+    type: "Agent(string source,bytes32 connectionId)"
+    source_mainnet: "a"
+    source_testnet: "b"
+  action_hash:
+    serialization: msgpack
+    hash: keccak256
+    nonce: u64-big-endian
+    vault_address: flag-byte-then-address-bytes
+    expires_after: zero-byte-then-u64-big-endian
+  signature:
+    algorithm: secp256k1
+    format: r-s-v
+    v_offset: 27
