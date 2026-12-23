@@ -45,7 +45,7 @@ class HyperliquidExampleTests(unittest.TestCase):
 
     def test_crate_identity(self):
         self.assertIn('name = "exchange-collection-hyperliquid"', self.cargo)
-        self.assertIn('version = "0.1.0"', self.cargo)
+        self.assertIn('version = "0.1.1"', self.cargo)
         self.assertIn("DO NOT EDIT", self.cargo)
         self.assertIn("DO NOT EDIT", self.lib)
 
@@ -61,9 +61,11 @@ class HyperliquidExampleTests(unittest.TestCase):
             self.lib)
 
     def test_one_async_method_per_operation(self):
-        # 3 operation methods; the shared request() helper is not pub.
+        # 3 operation methods + request_raw passthrough; the shared
+        # request() helper is not pub.
         self.assertEqual(self.lib.count("pub async fn "),
-                         EXPECTED_OPERATIONS)
+                         EXPECTED_OPERATIONS + 1)
+        self.assertIn("pub async fn request_raw(", self.lib)
         for method in ("get_info_or_orders", "post_exchange",
                        "post_core_action"):
             self.assertIn(f"pub async fn {method}(", self.lib)

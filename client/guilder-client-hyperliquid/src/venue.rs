@@ -298,11 +298,15 @@ impl HyperliquidClient {
                 e.retry_after.as_millis()
             )
         })?;
+        // Typed request validation, raw response passthrough: the
+        // scored typed response union loses fields when spec schema
+        // diverges from wire (metaAndAssetCtxs tuple vs object,
+        // szDecimals dropped 2026-12-23). Venue decoders own shape.
         let req: generated::models::GetInfoOrOrdersRequest =
             serde_json::from_value(body).map_err(|e| format!("typed info request: {e}"))?;
-        let resp = self.generated.get_info_or_orders(req).await
-            .map_err(|e| generated_error(call, &e, &self.rest_limiter))?;
-        serde_json::to_value(resp).map_err(|e| format!("typed info response: {e}"))
+        let body = serde_json::to_value(&req).map_err(|e| format!("typed info request: {e}"))?;
+        self.generated.request_raw("POST", "/info", Some(&body)).await
+            .map_err(|e| generated_error(call, &e, &self.rest_limiter))
     }
 
     /// Paced /info POST for indexer extensions: queues at the hard
@@ -314,11 +318,15 @@ impl HyperliquidClient {
         call: &str,
     ) -> Result<Value, String> {
         self.rest_limiter.acquire_paced(weight).await;
+        // Typed request validation, raw response passthrough: the
+        // scored typed response union loses fields when spec schema
+        // diverges from wire (metaAndAssetCtxs tuple vs object,
+        // szDecimals dropped 2026-12-23). Venue decoders own shape.
         let req: generated::models::GetInfoOrOrdersRequest =
             serde_json::from_value(body).map_err(|e| format!("typed info request: {e}"))?;
-        let resp = self.generated.get_info_or_orders(req).await
-            .map_err(|e| generated_error(call, &e, &self.rest_limiter))?;
-        serde_json::to_value(resp).map_err(|e| format!("typed info response: {e}"))
+        let body = serde_json::to_value(&req).map_err(|e| format!("typed info request: {e}"))?;
+        self.generated.request_raw("POST", "/info", Some(&body)).await
+            .map_err(|e| generated_error(call, &e, &self.rest_limiter))
     }
 
     /// POST /exchange through the generated client (signed payload
@@ -326,9 +334,9 @@ impl HyperliquidClient {
     pub(crate) async fn exchange_post(&self, payload: Value) -> Result<Value, String> {
         let req: generated::models::PostExchangeRequest =
             serde_json::from_value(payload).map_err(|e| format!("typed exchange request: {e}"))?;
-        let resp = self.generated.post_exchange(req).await
+        let payload = serde_json::to_value(&req).map_err(|e| format!("typed exchange request: {e}"))?;
+        let body = self.generated.request_raw("POST", "/exchange", Some(&payload)).await
             .map_err(|e| generated_error("exchange", &e, &self.rest_limiter))?;
-        let body = serde_json::to_value(resp).map_err(|e| format!("typed exchange response: {e}"))?;
         if body["status"].as_str() == Some("err") {
             return Err(body["response"]
                 .as_str()
