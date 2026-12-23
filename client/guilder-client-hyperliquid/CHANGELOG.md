@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0 — 2026-12-23
+- Abstraction 0.1.30 -> 0.2.0 (Binance client dep likewise); new `hal_adapter`: VenueHooks exactly 4 hooks (connect/auth/subscribe/snapshot), `hyperliquid_guilder_client` facade with pinned provenance, fail-closed before connect
+- WS: honour HTTPS_PROXY via HTTP CONNECT tunnel (tokio-tungstenite ignores env proxy; direct TLS behind egress proxy failed "wrong version number", live tests 0 events). Direct connect unchanged when no proxy configured
+- WS l2Book: `fast: true` — venue default is now slow (~13s gaps measured 2026-12-23), fast restores sub-second updates
+
 ## 0.7.11 — 2026-12-21
 
 ### Added

@@ -1,6 +1,11 @@
 /// Lifecycle status enum and atomic handle
 pub mod status;
 
+/// logical streams: envelope + timestamp-presence completeness (ABS-10)
+pub mod logical;
+
+pub use logical::{completeness, Completeness, LogicalEnvelope, MissingRange};
+
 /// orderbook data structures and live sync engine
 #[cfg(feature = "engine")]
 pub mod orderbook;

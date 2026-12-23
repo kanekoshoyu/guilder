@@ -1,3 +1,5 @@
+metadata:
+  version: "0.2.0"
 traits:
   - name: TestServer
     description: test server network connection
@@ -242,6 +244,30 @@ traits:
         return_type: Result<Vec<SymbolStatus>, String>
 
 
+  - name: SubscribeCandles
+    description: candle stream, ack first then snapshot-first stream (ABS-3)
+    async: true
+    template: false
+    methods:
+      - name: subscribe_candles
+        description: subscribe ack, ready when Ok
+        args: [{name: symbol, type: String}, {name: interval_ms, type: i64}]
+        return_type: Result<SubscriptionAck, StreamError>
+      - name: subscribe_candle_stream
+        description: closed/open candle stream, typed errors
+        args: [{name: symbol, type: String}, {name: interval_ms, type: i64}]
+        return_type: Stream<Result<Candle, StreamError>>
+
+  - name: WarmupSource
+    description: validity completeness, timestamp presence only (ABS-4)
+    async: true
+    template: false
+    methods:
+      - name: validity
+        args: [{name: request_id, type: String}, {name: data_type, type: String}, {name: coins, type: "Vec<String>"}, {name: from_ts_ms, type: i64}, {name: to_ts_ms, type: i64}]
+        return_type: Result<WarmupValidity, StreamError>
+
+
 enums:
   - name: Status
     values:
@@ -281,6 +307,10 @@ enums:
         description: order fully filled
       - name: Cancelled
         description: order cancelled
+      - name: Rejected
+        description: order rejected by venue
+      - name: Expired
+        description: order expired
 
   - name: MarketType
     description: type of market
@@ -336,6 +366,18 @@ enums:
 
 
 
+
+  - name: StreamErrorKind
+    derives: [Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize]
+    description: typed stream error kind (ABS-2)
+    values: [{name: Reconnecting}, {name: Gap}, {name: AuthDead}, {name: Stale}, {name: Terminal}, {name: Unsupported}]
+  - name: BackpressurePolicy
+    derives: [Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize]
+    description: coalescible may drop-oldest counted, lossless never silent (ABS-2)
+    values: [{name: Coalescible}, {name: Lossless}]
+  - name: ResyncReason
+    derives: [Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize]
+    values: [{name: Gap}, {name: Reconnect}, {name: Stale}, {name: SnapshotFirst}]
 
 structs:
   - name: ListingEvent
@@ -807,6 +849,29 @@ structs_extra:
       - {name: s, type: "[u8; 32]"}
       - {name: v, type: u8}
 
+  - name: StreamError
+    description: ABS type StreamError
+    values: [{name: kind, type: StreamErrorKind}, {name: message, type: String}, {name: retry_after_ms, type: "Option<i64>"}]
+  - name: SubscriptionAck
+    description: ABS type SubscriptionAck
+    values: [{name: subscription_id, type: String}, {name: stream, type: String}, {name: generation, type: i64}, {name: stale_after_ms, type: i64}]
+  - name: StreamHeartbeat
+    description: ABS type StreamHeartbeat
+    values: [{name: stream, type: String}, {name: exchange_ts_ms, type: i64}, {name: receive_ts_ms, type: i64}, {name: sequence, type: i64}]
+  - name: Candle
+    description: ABS type Candle
+    values: [{name: symbol, type: String}, {name: interval_ms, type: i64}, {name: open_ts_ms, type: i64}, {name: close_ts_ms, type: i64}, {name: exchange_ts_ms, type: i64}, {name: receive_ts_ms, type: i64}, {name: open, type: Decimal}, {name: high, type: Decimal}, {name: low, type: Decimal}, {name: close, type: Decimal}, {name: volume, type: Decimal}, {name: closed, type: bool}, {name: sequence, type: i64}]
+  - name: MissingRange
+    description: ABS type MissingRange
+    values: [{name: from_ts_ms, type: i64}, {name: to_ts_ms, type: i64}]
+  - name: WarmupValidity
+    description: ABS type WarmupValidity
+    values: [{name: complete, type: bool}, {name: percent, type: Decimal}, {name: missing_count, type: i64}, {name: missing_ranges, type: "Vec<MissingRange>"}, {name: request_id, type: String}]
+  - name: Provenance
+    derives: [Debug, Clone, PartialEq, Eq, Serialize, Deserialize]
+    description: ABS type Provenance
+    values: [{name: spec_version, type: String}, {name: spec_sha256, type: String}, {name: converter_version, type: String}, {name: trading_yaml_version, type: String}, {name: trading_yaml_sha256, type: String}]
+
 traits_extra:
   - name: Exchange
     description: typed account/order contract every venue implements; market data is NOT part (indexer single-source)
@@ -841,6 +906,15 @@ traits_extra:
         args: [{name: sz_decimals, type: u8}]
         return_type: InstrumentRules
         default_rust: "InstrumentRules::new(sz_decimals)"
+  - name: MarketDataVenue
+    description: combined market-data venue (ABS-6)
+    async: true
+    template: false
+    supertraits: [GetMarketData, SubscribeMarketData, SubscribeCandles, ListingEventSource, Send, Sync]
+    methods:
+      - name: venue_id
+        async: false
+        return_type: "&'static str"
   - name: LiquidationMapSource
     description: source serving the current liquidation map per symbol; None = no map built yet
     async: false

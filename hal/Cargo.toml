@@ -1,0 +1,9 @@
+[package]
+name="guilder-hal"
+version="0.1.0"
+edition="2021"
+description="shared HAL middleware, venue hooks and GuilderClient facade"
+license="MIT"
+
+[dependencies]
+guilder-abstraction="0.2.0"

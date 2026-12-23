@@ -2488,7 +2488,7 @@ mod msgpack_tests {
 
     #[test]
     fn test_msgpack_float() {
-        let result = value_to_msgpack(&json!(3.14));
+        let result = value_to_msgpack(&json!(3.5));
         assert_eq!(result[0], 0xcb); // float64 marker
         assert_eq!(result.len(), 9);
     }

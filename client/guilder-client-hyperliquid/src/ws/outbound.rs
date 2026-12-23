@@ -47,7 +47,9 @@ impl HyperliquidWsOutboundMessage {
     pub fn to_json(&self) -> String {
         match self {
             HyperliquidWsOutboundMessage::SubscribeL2Book { coin, n_sig_figs } => {
-                let mut sub = serde_json::json!({"type": "l2Book", "coin": coin});
+                // fast:true — venue default l2Book is now slow (~13s gaps
+                // measured 2026-12-23); fast restores sub-second updates.
+                let mut sub = serde_json::json!({"type": "l2Book", "coin": coin, "fast": true});
                 if let Some(nsf) = n_sig_figs {
                     sub["nSigFigs"] = serde_json::json!(nsf);
                 }

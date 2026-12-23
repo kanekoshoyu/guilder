@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-guilder-abstraction = { version = "0.1.30" }
+guilder-abstraction = { version = "0.2.0" }
 async-trait = "0.1"
 rust_decimal = "1"
 reqwest = { version = "0.12", features = ["json"] }
