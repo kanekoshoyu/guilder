@@ -6,7 +6,7 @@ Unopinionated multi-language cross-exchange crypto trading library in Rust.
 
 | Component | Path | Description |
 |---|---|---|
-| Abstraction | `abstraction/` | Trading traits defined in `trading.yaml`, auto-generated into Rust/Python |
+| Abstraction | `abstraction/` | Trading traits defined in `trading.yaml`, auto-generated into Rust/Python/Go |
 | Codegen | `abstraction/codegen/` | Reads `trading.yaml` and generates trait code |
 | Middleware | `middleware/` | Shared middleware written once (dedup/sequence/heartbeat/reconnect/resync/backpressure), VenueHooks, GuilderClient facade. Not a hardware abstraction layer — STM32 was a thinking model only |
 | Core | `core/` | Common trading components (`orderbook/`, `account/`, `currency_pair`) built on abstraction |
@@ -15,7 +15,7 @@ Unopinionated multi-language cross-exchange crypto trading library in Rust.
 ## How It Works
 
 1. `abstraction/trading.yaml` defines traits, enums, and structs in a language-neutral format
-2. `abstraction/codegen` generates `abstraction/target/rust/` and `abstraction/target/python/`
+2. `abstraction/codegen` generates `abstraction/target/rust/`, `abstraction/target/python/` and `abstraction/target/go/`; `converter/` converts OpenAPI specs to Go/Python native clients
 3. Exchange clients implement the generated traits against real APIs
 4. Strategies coded against the traits work across any exchange
 
