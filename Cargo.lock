@@ -684,6 +684,7 @@ dependencies = [
  "futures-util",
  "guilder-abstraction",
  "hex",
+ "reqwest",
  "rmp-serde",
  "rust_decimal",
  "serde",

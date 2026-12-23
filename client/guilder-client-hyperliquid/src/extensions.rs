@@ -125,6 +125,52 @@ pub struct LeaderboardEntry {
     pub month_volume: Decimal,
 }
 
+/// One hourly realized funding settlement (`fundingHistory`).
+/// `time_ms` is the venue settlement timestamp (hour boundary +
+/// small jitter); consumers bucket by floor to the hour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FundingHistoryEntry {
+    pub symbol: String,
+    pub time_ms: i64,
+    pub funding_rate: Decimal,
+    pub premium: Decimal,
+}
+
+/// Venue weight for `fundingHistory`: 20 + 1 per 20 rows returned
+/// (estimated from the requested window, as charged). Responses
+/// cap at 500 rows; callers chunk windows to <=500 hours.
+pub fn funding_history_weight(start_ms: i64, end_ms: i64) -> u32 {
+    let hours = ((end_ms - start_ms).max(0) / 3_600_000).max(0) as u64;
+    20 + hours.div_ceil(20) as u32
+}
+
+pub(crate) fn map_funding_history(
+    v: &Value,
+    symbol: &str,
+) -> Result<Vec<FundingHistoryEntry>, String> {
+    let rows = v
+        .as_array()
+        .ok_or_else(|| format!("fundingHistory {symbol}: non-array response"))?;
+    let mut out: Vec<FundingHistoryEntry> = rows
+        .iter()
+        .filter_map(|r| {
+            Some(FundingHistoryEntry {
+                symbol: r
+                    .get("coin")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or(symbol)
+                    .to_string(),
+                time_ms: r.get("time")?.as_i64()?,
+                funding_rate: dec_value(r.get("fundingRate")?)?,
+                premium: r.get("premium").map(dec_or_zero).unwrap_or(Decimal::ZERO),
+            })
+        })
+        .collect();
+    out.sort_by_key(|e| e.time_ms);
+    out.dedup_by_key(|e| e.time_ms);
+    Ok(out)
+}
+
 fn dec_value(v: &Value) -> Option<Decimal> {
     match v {
         Value::String(s) => Decimal::from_str(s).ok(),
@@ -409,21 +455,55 @@ impl HyperliquidClient {
         Ok(map_vault_addresses(&v))
     }
 
+    /// Extension: hourly realized funding history (paced REST,
+    /// weight 20 + 1/20 rows, 500-row response cap — chunk the
+    /// window). Real venue history only; there is no OI/volume
+    /// counterpart to pair it with.
+    pub async fn get_funding_history(
+        &self,
+        symbol: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<FundingHistoryEntry>, String> {
+        let weight = funding_history_weight(start_ms, end_ms);
+        let v = self
+            .info_post_paced(
+                serde_json::json!({"type": "fundingHistory",
+                    "coin": symbol,
+                    "startTime": start_ms, "endTime": end_ms}),
+                weight,
+                "get_funding_history",
+            )
+            .await?;
+        map_funding_history(&v, symbol)
+    }
+
     /// Extension: typed leaderboard rows (stats-data GET, mainnet
     /// only — there is no testnet leaderboard; asking is an error,
     /// never a silent mainnet answer on a testnet client).
+    /// Venue glue: stats-data is a different host absent from the
+    /// exchange-collection spec, so the generated client cannot
+    /// carry it; this one GET lives in the venue client until the
+    /// spec/converter grows a typed stats-data operation.
     pub async fn get_leaderboard(&self) -> Result<Vec<LeaderboardEntry>, String> {
         if self.network != HyperliquidNetwork::Mainnet {
             return Err("leaderboard is mainnet-only (stats-data)".to_string());
         }
-        // GAP (generated client): stats-data leaderboard is a GET on
-        // a different host, absent from the exchange-collection
-        // spec; the generated client has only POST /info, /exchange,
-        // /core and no generic GET. Fail closed instead of keeping a
-        // handwritten reqwest under-layer for one endpoint. Swap
-        // point: spec + converter generic/typed GET, then call it here.
-        let _ = map_leaderboard;
-        Err("leaderboard unavailable: stats-data GET not in generated exchange-collection client (spec gap)".to_string())
+        let resp = reqwest::Client::new()
+            .get("https://stats-data.hyperliquid.xyz/Mainnet/leaderboard")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            self.rest_limiter.record_http_429();
+            return Err("http_429 leaderboard".to_string());
+        }
+        if !status.is_success() {
+            return Err(format!("leaderboard HTTP {status}"));
+        }
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        Ok(map_leaderboard(&v))
     }
 
     /// Cumulative REST usage for this client's unified budget.
@@ -543,5 +623,25 @@ mod tests {
         assert_eq!(lb[0].address, "0xaa");
         assert_eq!(lb[0].day_volume, dec("10"));
         assert_eq!(lb[0].month_volume, dec("300"));
+    }
+
+    #[test]
+    fn funding_history_fixture_and_weight() {
+        let rows = map_funding_history(
+            &json!([
+            {"coin": "BTC", "fundingRate": "0.0000110249",
+             "premium": "-0.0004118007", "time": 1797228000053i64},
+            {"coin": "BTC", "fundingRate": "-0.0000134749",
+             "premium": "-0.0006077995", "time": 1797231600041i64},
+            {"coin": "BTC", "time": 1797235200000i64}]),
+            "BTC",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2, "rate-less row dropped, never zeroed");
+        assert_eq!(rows[0].funding_rate, dec("0.0000110249"));
+        assert_eq!(rows[1].premium, dec("-0.0006077995"));
+        assert_eq!(funding_history_weight(0, 8 * 86_400_000), 30);
+        assert_eq!(funding_history_weight(0, 12 * 86_400_000), 35);
+        assert!(map_funding_history(&Value::Null, "BTC").is_err());
     }
 }

@@ -13,7 +13,11 @@ guilder-abstraction = "0.2.0"
 # Generated under-layer (exchange-collection converter). Path dep
 # until Mister Sho approves crates.io publish for version pinning;
 # never hand-edit the generated crate.
-exchange-collection-hyperliquid = { path = "../../converter/examples/hyperliquid/rust" }
+exchange-collection-hyperliquid = { version = "0.1.0", path = "../../converter/examples/hyperliquid/rust" }
+# Venue glue only: stats-data leaderboard GET (different host, absent
+# from exchange-collection spec / generated client). Main REST/WS
+# under-layer stays the generated client.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 async-trait = "0.1"
 futures-core.workspace = true
 futures-util = "0.3"
