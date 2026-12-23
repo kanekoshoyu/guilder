@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "guilder-client-hyperliquid"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -666,7 +666,6 @@ dependencies = [
  "futures-core",
  "futures-util",
  "guilder-abstraction",
- "guilder-middleware",
  "hex",
  "k256",
  "reqwest",
@@ -695,13 +694,6 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "guilder-middleware"
-version = "0.1.0"
-dependencies = [
- "guilder-abstraction",
 ]
 
 [[package]]

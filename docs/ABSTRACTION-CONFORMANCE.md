@@ -1,4 +1,6 @@
 # Abstraction conformance ABS-1..12 (2026-12-23)
+
+> **Superseded in part 2026-12-23:** no middleware layer (Mister Sho hard order). ABS-7/8/9 (middleware crate, VenueHooks, GuilderClient facade) are deleted/obliterated, guilder-hal/guilder-middleware/guilder-client-hyperliquid deleted from crates.io. Above = abstraction (+core); below = each exchange implements the abstraction directly using the exchange-collection generated client. Rows below are the historical audit record.
 Order: abstraction first, then converter Go/Rust/Python. No client swarm until abstraction done.
 Audit 2026-12-23 vs HEAD 7a09b4e; doctrine: trading.yaml only source, root-only,
 snapshot/delta ordering, dedup, backpressure, timestamps, heartbeat, warmup,

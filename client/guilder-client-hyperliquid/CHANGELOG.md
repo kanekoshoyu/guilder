@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.8.2 — 2026-12-23 (in-repo only, crates.io copy deleted, do not republish)
+- No middleware layer (Mister Sho hard order): `guilder-middleware` dependency and `middleware_adapter` (facade/VenueHooks/MiddlewareConfig) deleted. `HyperliquidClient` implements the guilder-abstraction traits directly; provenance pinned inside the client (`provenance()` / `verify_provenance()`, fail-closed). Direction: each exchange implements the abstraction directly on the exchange-collection generated client (generator-produced, published to crates.io for version management; Guilder client connects abstraction to it). This crate is still hand-written and NOT final; rebuild not done in this change.
+
 ## 0.8.1 — 2026-12-23
 - Rename only: depends on `guilder-middleware` 0.1.0 (was `guilder-hal`), `hal_adapter` -> `middleware_adapter`, config field `hal` -> `middleware`. No behaviour change.
 

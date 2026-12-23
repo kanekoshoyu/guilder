@@ -5,7 +5,7 @@
 
 [Hyperliquid](https://hyperliquid.xyz) exchange client for the [guilder](https://github.com/kanekoshoyu/guilder) multi-exchange crypto trading library.
 
-Implements all guilder abstraction traits against the Hyperliquid REST and WebSocket APIs, so strategies written against the traits work on Hyperliquid with no exchange-specific code.
+Implements the guilder abstraction traits **directly** on `HyperliquidClient` against the Hyperliquid REST and WebSocket APIs — no middleware layer (deleted 2026-12-23, crates.io copy deleted, do not republish). Direction: each exchange implements the abstraction directly using the exchange-collection **generated** client underneath — hand-writing the under-layer client is wrong: the exchange-collection generator produces it (e.g. Hyperliquid), that generated client is published to crates.io for version management, and the Guilder client simply connects the upstream abstraction to that generated client; this crate is still the hand-written implementation, that rebuild is not yet done. Runnable proof: `cargo run -p guilder-client-hyperliquid --example hyperliquid-smoke` (public read-only BTC L2).
 
 ## Implementation status
 

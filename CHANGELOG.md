@@ -1,5 +1,9 @@
 # Changelog
 
+## No middleware layer — 2026-12-23
+- Mister Sho hard order: no middleware layer, maintenance impossible. `guilder-hal`, `guilder-middleware` and `guilder-client-hyperliquid` deleted from crates.io (404) and obliterated from the project; nothing republished. `middleware/` crate, `publish-middleware.yml`, and HL `middleware_adapter.rs` (GuilderClient facade / VenueHooks / MiddlewareConfig) removed from the repo.
+- Architecture: above = guilder-abstraction (+ guilder-core); below = each exchange implements the abstraction directly, using the exchange-collection **generated** client underneath — hand-writing the under-layer client is wrong: the exchange-collection generator produces it (e.g. Hyperliquid), that generated client is published to crates.io for version management, and the Guilder client simply connects the upstream abstraction to that generated client. HL client crate stays in-repo as the exchange implementation (hand-written for now; generated-client rebuild is direction, not done in this change), implements the abstraction traits directly on `HyperliquidClient`, provenance (trading.yaml version/sha, fail-closed) kept inside the HL client. HL 0.8.2 in-repo only.
+
 ## guilder-middleware 0.1.0 / guilder-client-hyperliquid 0.8.1 — 2026-12-23
 - Rename: `guilder-hal` -> `guilder-middleware` (crate dir `hal/` -> `middleware/`, lib `guilder_middleware`, `HalConfig` -> `MiddlewareConfig`). Guilder is an exchange library, not hardware; the STM32 HAL was a thinking model only, never the name.
 - `guilder-hal` 0.1.0 is **deleted from crates.io** (website-only action; API token gets 403). HL 0.8.0 depended on it and no longer resolves fresh — use HL 0.8.1 / `guilder-middleware`.

@@ -10,6 +10,8 @@ Unopinionated multi-language cross-exchange crypto trading library in Rust.
 
 Every crypto exchange has a different API, but they all do the same things: get prices, place orders, stream market data. Guilder defines those operations as a shared set of traits in a YAML file, auto-generates the trait code, and lets exchange clients implement them. Strategies written against the traits work on any exchange with no changes.
 
+**No middleware layer** (Mister Sho, 2026-12-23): `guilder-hal`, `guilder-middleware` and `guilder-client-hyperliquid` are deleted from crates.io and obliterated from the project — do not republish or recreate them. Above = `guilder-abstraction` (+ `guilder-core`); below = each exchange implements the abstraction **directly**, using the exchange-collection **generated** client underneath — hand-writing the under-layer client is wrong: the exchange-collection generator produces it (e.g. Hyperliquid), that generated client is published to crates.io for version management, and the Guilder client simply connects the upstream abstraction to that generated client — implement the abstraction trait directly on/for the generated client, pull it in, no wrapping layer-on-layer. There is no shared middleware/facade/hooks layer in between; reconnect/dedup/resync, where needed, live inside each exchange client itself.
+
 ## Crates
 
 | Crate | Description | crates.io |
@@ -59,8 +61,10 @@ Rules that keep it uniform:
   lib.rs included. Hand-writing a module beside the generated file
   is banned; behaviour that cannot be modelled declaratively lives
   in yaml `rust_impls`.
-- **Exchange = implementation + config only.** New functionality
-  goes into abstraction/core first; a client only implements it.
+- **Exchange = direct implementation + config only.** Each exchange
+  implements the abstraction directly (basis: the exchange-collection
+  generated client); no middleware layer. New functionality goes into
+  abstraction/core first; a client only implements it.
 - **Arrow is transport only** (flight layer), never inside
   abstraction or core.
 

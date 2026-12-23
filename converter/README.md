@@ -1,10 +1,15 @@
-# Guilder converter — OpenAPI to Go + Python
+# Guilder converter — OpenAPI to Go + Python + Rust
 
 Requirements: `docs/REQUIREMENTS-CONVERTER-GO-PYTHON-2026-12-23.md`
-(CONV-GP-1.x, 2.3, 2.4, 3.x, 4.1, 4.2). Converter version 0.1.0.
-Abstraction/codegen (`trading.yaml` targets, CONV-GP-2.1/2.2) is a
-separate worker; this directory is only the OpenAPI native-client
-converter (CONV-GP-2.3).
+(CONV-GP-1.x, 2.3, 2.4, 3.x, 4.1, 4.2) and
+`docs/REQUIREMENTS-CONVERTER-RUST-2026-12-23.md` (CONV-RS-1.x..4.x).
+Converter version 0.2.0. Mister Sho 2026-12-23: the under-layer
+client is never hand-written — this generator produces it, the
+generated crate is published to crates.io for version management, and
+the Guilder client connects the abstraction directly to it. No
+middleware/HAL layer anywhere. Abstraction/codegen (`trading.yaml`
+targets, CONV-GP-2.1/2.2) is a separate worker; this directory is
+only the OpenAPI native-client converter (CONV-GP-2.3).
 
 ## Use
 
@@ -12,11 +17,29 @@ converter (CONV-GP-2.3).
 python3 converter/convert.py path/to/venue_rest_openapi.yaml \
     --out converter/examples/venue --go-package venue
 # writes <out>/go/client.go and <out>/python/client.py
+
+python3 converter/convert.py path/to/venue_rest_openapi.yaml \
+    --out converter/examples/venue --languages rust \
+    --rust-crate exchange-collection-venue --rust-crate-version 0.1.0
+# writes <out>/rust/Cargo.toml and <out>/rust/src/lib.rs
+# (--rust-crate also implies the rust target without --languages)
+
 python3 -m unittest discover -s converter/tests -v
 ```
 
 Converter-time dependency: PyYAML. Generated runtime dependencies:
-none — Go `net/http`, Python `urllib`, stdlib only.
+Go/Python none (stdlib only); Rust `reqwest` (rustls) + `serde_json`.
+
+## Rust target
+
+Publishable standalone crate (`[workspace]` detach, MIT, edition
+2021): one `async fn` per `operationId`, typed params (optional =
+`Option<T>`, arrays = `Vec<T>`), JSON body passthrough, raw JSON
+response (`serde_json::Value`), auth header hook only, `base_url`
+required with no mainnet default, pinned spec-sha256 fail-closed,
+provenance consts `SPEC_VERSION` / `SPEC_SHA256` /
+`CONVERTER_VERSION` / `OPERATION_COUNT`, DO NOT EDIT headers,
+deterministic, rustfmt/clippy-clean by construction.
 
 ## What is generated
 
@@ -83,3 +106,45 @@ Tests import the generated Python client and exercise it against a
 mocked transport. Any live call is testnet read-only status only
 (`GET /` on `https://api.testnet.lighter.xyz`, the testnet server
 named in the spec); no mainnet, no credentials, no orders.
+
+## Hyperliquid proof (CONV-RS-4.1..4.4)
+
+`examples/hyperliquid/rust/` is the generated crate
+`exchange-collection-hyperliquid` 0.1.0 (crates.io name checked free
+via API, 404, before generation), from exchange-collection
+`asset/hyperliquid_rest_openapi.yaml` (spec 1.1.0, sha256
+`0df8bd8fb8f84deca98b736594d6756b452712dcf13ed9d3a3c64c6411ed2bbc`):
+3 operations in the spec, 3 async methods generated
+(`get_info_or_orders` POST `/info`, `post_exchange` POST `/exchange`,
+`post_core_action` POST `/core`). The many `/info` request types are
+body-discriminated (`body.type`), not separate operations — that is
+the honest shape of the spec, not missing generation. Regenerate
+with:
+
+```sh
+python3 converter/convert.py \
+  ~/workspace/exchange-collection-collector/asset/hyperliquid_rest_openapi.yaml \
+  --out converter/examples/hyperliquid --languages rust \
+  --rust-crate exchange-collection-hyperliquid --rust-crate-version 0.1.0
+cd converter/examples/hyperliquid/rust
+cargo check && cargo clippy -- -D warnings && cargo fmt --check
+cargo publish --dry-run
+```
+
+Live proof: public read-only `POST /info {"type":"meta"}` against
+the testnet base URL only; no keys, no signing, no orders, no
+mainnet. Simple testing script:
+`converter/examples/hyperliquid/smoke-test.sh` (gate +
+`cargo run --example info-meta`, hand-written smoke example beside
+the generated crate). Publish path:
+`.github/workflows/publish-exchange-collection-hyperliquid.yml` —
+Mister Sho 2026-12-23 18:22: do NOT publish yet, workflow is
+`workflow_dispatch` only and must not be run; ONE PR for his
+review, no merge.
+
+Honest gaps: WebSocket is NOT generated (AsyncAPI modelling is a
+separate spec); Hyperliquid signing (EIP-712/msgpack body signing
+for `/exchange`) is NOT generated — the crate exposes the auth
+header hook and raw body passthrough, signing stays with the caller
+above the generated client. No typed request/response structs in
+v1: bodies and responses are raw `serde_json::Value` passthrough.

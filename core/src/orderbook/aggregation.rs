@@ -1,5 +1,5 @@
 //! L2 aggregation map: cumulative prefix volume/notional,
-//! within-bp depth, VWAP walk, coverage. Common middleware
+//! within-bp depth, VWAP walk, coverage. Common core logic
 //! (venue-agnostic, exact Decimal) — belongs in guilder-core;
 //! Arrow columnar transport stays in guilder-flight, band/G
 //! signal aggregation stays in the signal layer.
