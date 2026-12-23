@@ -5,18 +5,21 @@ use std::fmt::{self};
 enum ProgrammingLanguage {
     Rust,
     Python,
+    Go,
 }
 impl ProgrammingLanguage {
     pub fn file_extension(&self) -> &'static str {
         match self {
             Self::Rust => "rs",
             Self::Python => "py",
+            Self::Go => "go",
         }
     }
     pub fn alias(&self) -> &'static str {
         match self {
             Self::Rust => "rust",
             Self::Python => "python",
+            Self::Go => "go",
         }
     }
 }
@@ -289,23 +292,12 @@ impl ValueType {
                         value_type.to_string_async(ProgrammingLanguage::Python, is_async)
                     )
                 }
-                Self::CustomType(type_str) => match type_str.as_str() {
-                    "&str" | "&'static str" => "str".into(),
-                    "usize" => "int".into(),
-                    "[u8; 32]" | "&[u8; 32]" => "bytes".into(),
-                    other if other.starts_with("BTreeMap<") => {
-                        format!("dict[{}]", &other[9..other.len() - 1])
-                    }
-                    other if other.starts_with("Option<") => {
-                        format!("{} | None", &other[7..other.len() - 1])
-                    }
-                    other if other.starts_with("&[") => {
-                        format!("list[{}]", &other[2..other.len() - 1])
-                    }
-                    other if other.starts_with('&') => other[1..].to_string(),
-                    other => other.to_string(),
-                },
+                // Rust-isms (Result<..>, Option<Decimal>, &[u8; 32], ..)
+                // are sanitized recursively; verbatim Rust syntax is not
+                // valid Python (Result<bool, String> was a SyntaxError).
+                Self::CustomType(type_str) => py_type_str(type_str),
             },
+            ProgrammingLanguage::Go => go_value_type(self),
         }
     }
 }
@@ -641,6 +633,11 @@ fn codegen_str_python(config: YamlConfig) -> String {
 
     let has_async = config.traits.iter().any(|t| t.r#async);
 
+    code.push_str("# GENERATED from abstraction/trading.yaml by abstraction/codegen.\n");
+    code.push_str("# Do not edit: trading.yaml is the only source.\n");
+    // Lazy annotations: forward references between generated classes
+    // must not fail at import time.
+    code.push_str("from __future__ import annotations\n\n");
     // Import the necessary ABC modules at the top
     code.push_str("from abc import ABC, abstractmethod\n");
     code.push_str("from enum import Enum\n");
@@ -650,6 +647,9 @@ fn codegen_str_python(config: YamlConfig) -> String {
         code.push_str("from typing import Iterator\n");
     }
     code.push('\n');
+    // Provenance parity with the Rust/Go targets (CONV-GP-2.2).
+    code.push_str(&format!("TRADING_YAML_VERSION = {:?}\n", config.metadata.version));
+    code.push_str(&format!("TRADING_YAML_SHA256 = {:?}\n\n", config.content_sha256));
     for c in &config.constants {
         code.push_str(&format!("{} = {}\n", c.name, c.value));
     }
@@ -743,6 +743,524 @@ fn codegen_str_python(config: YamlConfig) -> String {
         code.push('\n');
     }
 
+    code
+}
+
+// ---- Go + Python type sanitizers (CONV-GP-2.1 / 2.2) ----
+// trading.yaml custom types carry Rust syntax (Result<T, String>,
+// Option<Decimal>, &[u8; 32], Arc<dyn Exchange>, ...). Both targets
+// parse that syntax recursively instead of printing it verbatim.
+
+/// Inner text of `Name<...>` when `s` is exactly that generic form.
+fn strip_generic<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    s.strip_prefix(name)?.strip_prefix('<')?.strip_suffix('>')
+}
+
+/// Split generic arguments on top-level commas: `Vec<Position>, String`
+/// -> ["Vec<Position>", "String"].
+fn split_top_level_args(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut rest = s;
+    while let Some(pos) = find_top_level_comma(rest) {
+        args.push(rest[..pos].trim().to_string());
+        rest = &rest[pos + 1..];
+    }
+    args.push(rest.trim().to_string());
+    args
+}
+
+/// snake_case / SCREAMING_SNAKE -> PascalCase, with Go initialisms.
+fn pascal_case(s: &str) -> String {
+    let mut out = String::new();
+    for part in s.split('_').filter(|p| !p.is_empty()) {
+        match part {
+            "id" => out.push_str("ID"),
+            "oi" => out.push_str("OI"),
+            _ => {
+                let mut chars = part.chars();
+                if let Some(first) = chars.next() {
+                    out.extend(first.to_uppercase());
+                    let rest: String = chars.collect();
+                    // SCREAMING parts (constants) fold to Capitalized.
+                    if rest.chars().all(|c| !c.is_ascii_lowercase()) {
+                        out.push_str(&rest.to_lowercase());
+                    } else {
+                        out.push_str(&rest);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// snake_case -> camelCase for Go parameter names; keywords get `_`.
+fn camel_case(s: &str) -> String {
+    let pascal = pascal_case(s);
+    let mut chars = pascal.chars();
+    let camel = match chars.next() {
+        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
+        None => pascal,
+    };
+    const GO_KEYWORDS: [&str; 25] = [
+        "break", "case", "chan", "const", "continue", "default", "defer",
+        "else", "fallthrough", "for", "func", "go", "goto", "if", "import",
+        "interface", "map", "package", "range", "return", "select", "struct",
+        "switch", "type", "var",
+    ];
+    if GO_KEYWORDS.contains(&camel.as_str()) {
+        format!("{}_", camel)
+    } else {
+        camel
+    }
+}
+
+/// One `// Name: description` doc comment (description flattened to one
+/// line); empty when there is no description.
+fn go_doc(indent: &str, name: &str, description: Option<&str>) -> String {
+    match description {
+        Some(desc) if !desc.trim().is_empty() => {
+            format!("{}// {}: {}\n", indent, name, desc.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+        _ => String::new(),
+    }
+}
+
+/// Rust type string -> Go type. Mapping: Decimal -> string (exact
+/// decimal text, never float), Option<T> -> *T (nil = absent),
+/// Vec<T>/&[T] -> []T, HashMap/BTreeMap -> map, &str -> string,
+/// usize -> uint64, [u8; N] -> [N]byte, Arc<dyn T>/dyn T -> T.
+/// Result<T, E> in a nested position (e.g. streamed) -> Result[T];
+/// a direct method return is unwrapped by `go_return_type` instead.
+/// i128/u128 have no Go counterpart and map to string like Decimal.
+fn go_type_str(s: &str) -> String {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('&') {
+        // &str, &[T], &[u8; 32], &'static str, &T: Go takes the value;
+        // Option<&T> re-adds the pointer in the Option branch below.
+        let rest = rest.trim();
+        let rest = match rest.strip_prefix('\'') {
+            Some(after_lifetime) => after_lifetime
+                .split_once(char::is_whitespace)
+                .map(|(_, tail)| tail.trim())
+                .unwrap_or(rest),
+            None => rest,
+        };
+        return go_type_str(rest);
+    }
+    if let Some(inner) = strip_generic(s, "Option") {
+        return format!("*{}", go_type_str(inner));
+    }
+    if let Some(inner) = strip_generic(s, "Vec") {
+        // Vec<u8> is []byte, the Go byte-slice idiom.
+        return if inner.trim() == "u8" {
+            "[]byte".into()
+        } else {
+            format!("[]{}", go_type_str(inner))
+        };
+    }
+    if let Some(inner) = strip_generic(s, "Stream") {
+        return format!("<-chan {}", go_type_str(inner));
+    }
+    if let Some(inner) = strip_generic(s, "Iterator") {
+        return format!("func() ({}, bool)", go_type_str(inner));
+    }
+    if let Some(inner) = strip_generic(s, "Result") {
+        let args = split_top_level_args(inner);
+        return format!("Result[{}]", go_type_str(&args[0]));
+    }
+    for map_name in ["HashMap", "BTreeMap"] {
+        if let Some(inner) = strip_generic(s, map_name) {
+            let args = split_top_level_args(inner);
+            assert!(args.len() == 2, "{} needs key and value: {}", map_name, s);
+            return format!("map[{}]{}", go_type_str(&args[0]), go_type_str(&args[1]));
+        }
+    }
+    if let Some(inner) = strip_generic(s, "Arc") {
+        return go_type_str(inner);
+    }
+    if let Some(inner) = strip_generic(s, "Box") {
+        let inner = inner.trim();
+        return if inner.starts_with("dyn ") {
+            go_type_str(inner)
+        } else {
+            format!("*{}", go_type_str(inner))
+        };
+    }
+    if let Some(rest) = s.strip_prefix("dyn ") {
+        return go_type_str(rest);
+    }
+    if let Some(rest) = s.strip_prefix("impl ") {
+        return go_type_str(rest);
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        if let Some((elem, len)) = inner.split_once(';') {
+            // [u8; 32] -> [32]byte.
+            let elem = if elem.trim() == "u8" { "byte".into() } else { go_type_str(elem) };
+            return format!("[{}]{}", len.trim(), elem);
+        }
+        return if inner.trim() == "u8" {
+            "[]byte".into()
+        } else {
+            format!("[]{}", go_type_str(inner))
+        };
+    }
+    match s {
+        "i8" => "int8".into(),
+        "i16" => "int16".into(),
+        "i32" => "int32".into(),
+        "i64" => "int64".into(),
+        "u8" => "uint8".into(),
+        "u16" => "uint16".into(),
+        "u32" => "uint32".into(),
+        "u64" => "uint64".into(),
+        "f32" => "float32".into(),
+        "f64" => "float64".into(),
+        "bool" => "bool".into(),
+        "i128" | "u128" | "Decimal" | "String" | "str" => "string".into(),
+        "char" => "rune".into(),
+        "usize" => "uint64".into(),
+        "isize" => "int64".into(),
+        "()" => "struct{}".into(),
+        other => other.to_string(),
+    }
+}
+
+fn go_value_type(vt: &ValueType) -> String {
+    match vt {
+        ValueType::I8 => "int8".into(),
+        ValueType::I16 => "int16".into(),
+        ValueType::I32 => "int32".into(),
+        ValueType::I64 => "int64".into(),
+        ValueType::I128 => "string".into(),
+        ValueType::U8 => "uint8".into(),
+        ValueType::U16 => "uint16".into(),
+        ValueType::U32 => "uint32".into(),
+        ValueType::U64 => "uint64".into(),
+        ValueType::U128 => "string".into(),
+        ValueType::F32 => "float32".into(),
+        ValueType::F64 => "float64".into(),
+        ValueType::Decimal => "string".into(),
+        ValueType::Bool => "bool".into(),
+        ValueType::Char => "rune".into(),
+        ValueType::String => "string".into(),
+        ValueType::Unit => "struct{}".into(),
+        ValueType::Stream(inner) => format!("<-chan {}", go_value_type(inner)),
+        ValueType::Iter(inner) => format!("func() ({}, bool)", go_value_type(inner)),
+        ValueType::List(inner) => {
+            if matches!(**inner, ValueType::U8) {
+                "[]byte".into()
+            } else {
+                format!("[]{}", go_value_type(inner))
+            }
+        }
+        ValueType::Map { key_type, value_type } => {
+            format!("map[{}]{}", go_value_type(key_type), go_value_type(value_type))
+        }
+        ValueType::CustomType(type_str) => go_type_str(type_str),
+    }
+}
+
+/// Go return clause for an interface method: `()` -> nothing,
+/// `Result<T, E>` -> `(T, error)` (`Result<(), E>` -> `error`; the
+/// error value carries E, e.g. ExchangeError, which implements error),
+/// anything else is the plain mapped type (Stream<T> -> `<-chan T`).
+fn go_return_type(vt: &ValueType) -> String {
+    match vt {
+        ValueType::Unit => String::new(),
+        ValueType::CustomType(s) => match strip_generic(s.trim(), "Result") {
+            Some(inner) => {
+                let args = split_top_level_args(inner);
+                assert!(args.len() == 2, "Result needs value and error: {}", s);
+                if args[0] == "()" {
+                    "error".into()
+                } else {
+                    format!("({}, error)", go_type_str(&args[0]))
+                }
+            }
+            None => go_type_str(s),
+        },
+        other => go_value_type(other),
+    }
+}
+
+/// Rust type string -> Python annotation. Result<T, E> -> T (errors
+/// raise, Python-style), Option<T> -> `T | None`, Decimal -> str.
+fn py_type_str(s: &str) -> String {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('&') {
+        let rest = rest.trim();
+        let rest = match rest.strip_prefix('\'') {
+            Some(after_lifetime) => after_lifetime
+                .split_once(char::is_whitespace)
+                .map(|(_, tail)| tail.trim())
+                .unwrap_or(rest),
+            None => rest,
+        };
+        return py_type_str(rest);
+    }
+    if let Some(inner) = strip_generic(s, "Option") {
+        return format!("{} | None", py_type_str(inner));
+    }
+    if let Some(inner) = strip_generic(s, "Vec") {
+        return format!("list[{}]", py_type_str(inner));
+    }
+    if let Some(inner) = strip_generic(s, "Stream") {
+        return format!("AsyncIterator[{}]", py_type_str(inner));
+    }
+    if let Some(inner) = strip_generic(s, "Iterator") {
+        return format!("Iterator[{}]", py_type_str(inner));
+    }
+    if let Some(inner) = strip_generic(s, "Result") {
+        let args = split_top_level_args(inner);
+        return py_type_str(&args[0]);
+    }
+    for map_name in ["HashMap", "BTreeMap"] {
+        if let Some(inner) = strip_generic(s, map_name) {
+            let args = split_top_level_args(inner);
+            assert!(args.len() == 2, "{} needs key and value: {}", map_name, s);
+            return format!("dict[{}, {}]", py_type_str(&args[0]), py_type_str(&args[1]));
+        }
+    }
+    for wrapper in ["Arc", "Box"] {
+        if let Some(inner) = strip_generic(s, wrapper) {
+            return py_type_str(inner);
+        }
+    }
+    if let Some(rest) = s.strip_prefix("dyn ") {
+        return py_type_str(rest);
+    }
+    if let Some(rest) = s.strip_prefix("impl ") {
+        return py_type_str(rest);
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        if let Some((elem, _len)) = inner.split_once(';') {
+            return if elem.trim() == "u8" {
+                "bytes".into()
+            } else {
+                format!("list[{}]", py_type_str(elem))
+            };
+        }
+        return format!("list[{}]", py_type_str(inner));
+    }
+    match s {
+        "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128"
+        | "usize" | "isize" => "int".into(),
+        "f32" | "f64" => "float".into(),
+        "Decimal" | "String" | "str" | "char" => "str".into(),
+        "bool" => "bool".into(),
+        "()" => "None".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Struct field lines, gofmt-aligned: names padded to one column,
+/// types padded to the tag column when tags are present.
+/// Fields are (name, type, json tag or empty).
+fn go_struct_fields(fields: &[(String, String, String)]) -> String {
+    let name_width = fields.iter().map(|f| f.0.len()).max().unwrap_or(0);
+    let type_width = fields.iter().map(|f| f.1.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (name, ty, tag) in fields {
+        if tag.is_empty() {
+            out.push_str(&format!("\t{:<name_width$} {}\n", name, ty));
+        } else {
+            out.push_str(&format!("\t{:<name_width$} {:<type_width$} `{}`\n", name, ty, tag));
+        }
+    }
+    out
+}
+
+fn codegen_str_go(config: YamlConfig) -> String {
+    let mut code = String::new();
+    code.push_str("// Code generated from abstraction/trading.yaml by abstraction/codegen. DO NOT EDIT.\n\n");
+    code.push_str("// Package guilderabstraction is the Go form of the Guilder trading\n");
+    code.push_str("// abstraction defined in abstraction/trading.yaml, the only source.\n");
+    code.push_str("//\n");
+    code.push_str("// Type mapping: Decimal is string (exact decimal text, never float),\n");
+    code.push_str("// Option<T> is *T (nil means absent), Stream<T> is <-chan T, and a\n");
+    code.push_str("// method returning Result<T, E> returns (T, error); streamed results\n");
+    code.push_str("// arrive as Result[T] values on the channel.\n");
+    code.push_str("package guilderabstraction\n\n");
+
+    // Provenance (CONV-GP-2.2), same values as the Rust/Python targets.
+    let provenance = [
+        ("TradingYamlVersion", config.metadata.version.clone()),
+        ("TradingYamlSha256", config.content_sha256.clone()),
+    ];
+    let width = provenance.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    code.push_str("// Provenance of this generated package: the trading.yaml it was\n");
+    code.push_str("// generated from. Verify TradingYamlSha256 when pinning a version.\n");
+    code.push_str("const (\n");
+    for (name, value) in &provenance {
+        code.push_str(&format!("\t{:<width$} = {:?}\n", name, value));
+    }
+    code.push_str(")\n\n");
+
+    // constants
+    for c in &config.constants {
+        let name = pascal_case(&c.name);
+        code.push_str(&go_doc("", &name, c.description.as_deref()));
+        code.push_str(&format!("const {} {} = {}\n\n", name, go_type_str(&c.const_type), c.value));
+    }
+
+    // Streamed Result<T, E> element type (direct returns unwrap to
+    // (T, error) instead; see go_return_type).
+    code.push_str("// Result is one streamed outcome: Value on success, Err on failure.\n");
+    code.push_str("type Result[T any] struct {\n");
+    code.push_str(&go_struct_fields(&[
+        ("Value".into(), "T".into(), String::new()),
+        ("Err".into(), "error".into(), String::new()),
+    ]));
+    code.push_str("}\n\n");
+
+    // enums: plain enums are typed string consts; an enum whose
+    // variants carry fields (ExchangeError) becomes a struct with a
+    // Kind discriminator plus the union of variant fields, and an
+    // Error() method so it can travel as a Go error value.
+    let type_names: Vec<&str> = config
+        .enums
+        .iter()
+        .map(|e| e.name.as_str())
+        .chain(config.structs.iter().map(|s| s.name.as_str()))
+        .collect();
+    for en in &config.enums {
+        let has_fields = en.values.iter().any(|v| !v.fields.is_empty());
+        if !has_fields {
+            code.push_str(&go_doc("", &en.name, en.description.as_deref()));
+            code.push_str(&format!("type {} string\n\n", en.name));
+            let consts: Vec<(String, String)> = en
+                .values
+                .iter()
+                .map(|v| (format!("{}{}", en.name, v.name), v.name.clone()))
+                .collect();
+            let width = consts.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+            code.push_str("const (\n");
+            for (name, value) in &consts {
+                code.push_str(&format!("\t{:<width$} {} = {:?}\n", name, en.name, value));
+            }
+            code.push_str(")\n\n");
+            continue;
+        }
+        let kind_name = format!("{}Kind", en.name);
+        assert!(
+            !type_names.contains(&kind_name.as_str()),
+            "generated kind type {} collides with a trading.yaml type",
+            kind_name
+        );
+        code.push_str(&format!("// {} discriminates {} variants.\n", kind_name, en.name));
+        code.push_str(&format!("type {} string\n\n", kind_name));
+        let consts: Vec<(String, String)> = en
+            .values
+            .iter()
+            .map(|v| (format!("{}{}", kind_name, v.name), v.name.clone()))
+            .collect();
+        let width = consts.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+        code.push_str("const (\n");
+        for (name, value) in &consts {
+            code.push_str(&format!("\t{:<width$} {} = {:?}\n", name, kind_name, value));
+        }
+        code.push_str(")\n\n");
+
+        let mut fields: Vec<(String, String, String)> =
+            vec![("Kind".into(), kind_name.clone(), "json:\"kind\"".into())];
+        let mut seen: Vec<String> = Vec::new();
+        let mut has_message = false;
+        for value in &en.values {
+            for f in &value.fields {
+                if seen.contains(&f.name) {
+                    continue;
+                }
+                seen.push(f.name.clone());
+                has_message |= f.name == "message";
+                let ty = go_value_type(&f.value_type);
+                let omitempty = if ty.starts_with('*') { ",omitempty" } else { "" };
+                fields.push((
+                    pascal_case(&f.name),
+                    ty,
+                    format!("json:\"{}{}\"", f.name, omitempty),
+                ));
+            }
+        }
+        code.push_str(&go_doc("", &en.name, en.description.as_deref()));
+        code.push_str(&format!("type {} struct {{\n", en.name));
+        code.push_str(&go_struct_fields(&fields));
+        code.push_str("}\n\n");
+        code.push_str(&format!("// Error implements the error interface for {}.\n", en.name));
+        code.push_str(&format!("func (e {}) Error() string {{\n", en.name));
+        if has_message {
+            code.push_str("\tif e.Message != \"\" {\n");
+            code.push_str("\t\treturn string(e.Kind) + \": \" + e.Message\n");
+            code.push_str("\t}\n");
+        }
+        code.push_str("\treturn string(e.Kind)\n");
+        code.push_str("}\n\n");
+    }
+
+    // structs: exported fields, json tags keep the trading.yaml names.
+    for st in &config.structs {
+        code.push_str(&go_doc("", &st.name, Some(&st.description)));
+        let mut fields: Vec<(String, String, String)> = Vec::new();
+        if !st.tuple.is_empty() {
+            // Tuple struct (newtype/handle): exported Value field(s).
+            for (i, ty) in st.tuple.iter().enumerate() {
+                let (name, json_name) = if i == 0 {
+                    ("Value".to_string(), "value".to_string())
+                } else {
+                    (format!("Value{}", i), format!("value{}", i))
+                };
+                fields.push((name, go_type_str(ty), format!("json:\"{}\"", json_name)));
+            }
+        } else {
+            for value in &st.values {
+                let ty = go_value_type(&value.value_type);
+                let omitempty = if ty.starts_with('*') { ",omitempty" } else { "" };
+                fields.push((
+                    pascal_case(&value.name),
+                    ty,
+                    format!("json:\"{}{}\"", value.name, omitempty),
+                ));
+            }
+        }
+        if fields.is_empty() {
+            code.push_str(&format!("type {} struct{{}}\n\n", st.name));
+        } else {
+            code.push_str(&format!("type {} struct {{\n", st.name));
+            code.push_str(&go_struct_fields(&fields));
+            code.push_str("}\n\n");
+        }
+    }
+
+    // traits -> interfaces; supertraits embed (Send/Sync have no Go form).
+    for tr in &config.traits {
+        code.push_str(&go_doc("", &tr.name, tr.description.as_deref()));
+        code.push_str(&format!("type {} interface {{\n", tr.name));
+        for supertrait in tr.supertraits.iter().filter(|s| *s != "Send" && *s != "Sync") {
+            code.push_str(&format!("\t{}\n", supertrait));
+        }
+        for method in &tr.methods {
+            let name = pascal_case(&method.name);
+            code.push_str(&go_doc("\t", &name, method.description.as_deref()));
+            let args: Vec<String> = method
+                .args
+                .iter()
+                .map(|arg| format!("{} {}", camel_case(&arg.name), go_value_type(&arg.arg_type)))
+                .collect();
+            let ret = go_return_type(&method.return_type);
+            if ret.is_empty() {
+                code.push_str(&format!("\t{}({})\n", name, args.join(", ")));
+            } else {
+                code.push_str(&format!("\t{}({}) {}\n", name, args.join(", "), ret));
+            }
+        }
+        code.push_str("}\n\n");
+    }
+
+    // gofmt: exactly one trailing newline.
+    let mut code = code.trim_end().to_string();
+    code.push('\n');
     code
 }
 
@@ -935,6 +1453,7 @@ fn codegen(
     let codegen_str = match language {
         ProgrammingLanguage::Rust => codegen_str_rust(config),
         ProgrammingLanguage::Python => codegen_str_python(config),
+        ProgrammingLanguage::Go => codegen_str_go(config),
     };
     let output_path = match language {
         ProgrammingLanguage::Rust => format!(
@@ -943,7 +1462,7 @@ fn codegen(
             language.alias(),
             language.file_extension()
         ),
-        ProgrammingLanguage::Python => format!(
+        ProgrammingLanguage::Python | ProgrammingLanguage::Go => format!(
             "{}/{}/guilder_abstraction.{}",
             output_path.as_ref().display(),
             language.alias(),
@@ -983,7 +1502,11 @@ pub use guilder_abstraction::*;
 fn main() {
     let config = parse_yaml("../trading.yaml").merged();
     let output_path = "../target";
-    let languages = [ProgrammingLanguage::Rust, ProgrammingLanguage::Python];
+    let languages = [
+        ProgrammingLanguage::Rust,
+        ProgrammingLanguage::Python,
+        ProgrammingLanguage::Go,
+    ];
     // let languages = [ProgrammingLanguage::Python];
     for language in languages {
         if let Err(e) = codegen(config.clone(), language, output_path) {
