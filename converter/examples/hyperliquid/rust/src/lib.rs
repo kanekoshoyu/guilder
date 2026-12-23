@@ -168,6 +168,22 @@ impl Client {
         &self.base_url
     }
 
+    /// Raw JSON request passthrough: typed response unions can lose
+    /// fields when a spec schema diverges from the wire (e.g.
+    /// tuple-shaped responses modelled as objects); callers that
+    /// decode venue payloads themselves use this so no field is
+    /// silently dropped by a scored union decode.
+    pub async fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, Error> {
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|error| Error::BodyEncode(error.to_string()))?;
+        self.request(method, path, &[], &[], body).await
+    }
+
     async fn request(
         &self,
         method: reqwest::Method,

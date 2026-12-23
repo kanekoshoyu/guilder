@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "exchange-collection-hyperliquid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "k256",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "guilder-client-hyperliquid"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-stream",
  "async-trait",
