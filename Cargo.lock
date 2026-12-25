@@ -433,6 +433,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "exchange-collection-binance"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "exchange-collection-hyperliquid"
 version = "0.1.1"
 dependencies = [
@@ -443,6 +456,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha3",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "exchange-collection-lighter"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "rmp-serde",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-tungstenite",
 ]
@@ -663,14 +689,18 @@ dependencies = [
 
 [[package]]
 name = "guilder-client-binance"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
+ "exchange-collection-binance",
  "futures-core",
  "futures-util",
  "guilder-abstraction",
  "reqwest",
  "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -691,6 +721,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "guilder-client-lighter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "exchange-collection-lighter",
+ "guilder-abstraction",
+ "rust_decimal",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@ exclude = [
     "client/guilder-client-template", # codegen template, not a real crate
     "client/.claude", # claude code config directory
     "converter/examples/hyperliquid/rust", # generated standalone crate (own [workspace]); path dep of HL client until crates.io publish approved
+    "converter/examples/binance/rust", # generated standalone crate; path dep of Binance client until publish approved
+    "converter/examples/lighter/rust", # generated standalone crate; path dep of Lighter client until publish approved
 ]
 
 [patch.crates-io]

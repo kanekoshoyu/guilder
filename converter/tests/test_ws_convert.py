@@ -149,8 +149,9 @@ class WsParseTests(unittest.TestCase):
         with self.assertRaisesRegex(convert.SpecError, "AsyncAPI 3"):
             convert.load_ws_spec(json.dumps(spec).encode())
         spec = ws_spec()
-        del spec["channels"]["l2Book"]
-        del spec["channels"]["userEvents"]
+        # URL-stream mode: no subscribe channel is OK when event
+        # payloads exist (Binance); fail closed only with neither.
+        spec["channels"] = {"empty": {"address": "empty", "messages": {}}}
         with self.assertRaisesRegex(convert.SpecError, "no subscribe channel"):
             convert.load_ws_spec(json.dumps(spec).encode())
 
