@@ -61,7 +61,7 @@ from pathlib import Path
 
 import yaml
 
-CONVERTER_VERSION = "0.5.0"
+CONVERTER_VERSION = "0.6.0"
 HTTP_METHODS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
 
 
@@ -2285,18 +2285,21 @@ class RustModels:
             "/// else a borrowing peek struct that skips other fields.",
             "fn peek_channel_json(text: &str) -> Option<&str> {",
             "    let trimmed = text.trim_start();",
-            '    if let Some(rest) = trimmed.strip_prefix("{\\"channel\\":\\"") {',
-            "        if let Some(end) = rest.find('\"') {",
-            "            return Some(&rest[..end]);",
+            '    for prefix in ["{\\"channel\\":\\"", "{\\"e\\":\\""] {',
+            '        if let Some(rest) = trimmed.strip_prefix(prefix) {',
+            "            if let Some(end) = rest.find('\"') {",
+            "                return Some(&rest[..end]);",
+            "            }",
             "        }",
             "    }",
             "    #[derive(Deserialize)]",
             "    struct Peek<'a> {",
-            "        channel: &'a str,",
+            "        channel: Option<&'a str>,",
+            "        e: Option<&'a str>,",
             "    }",
             "    serde_json::from_str::<Peek>(text)",
             "        .ok()",
-            "        .map(|peek| peek.channel)",
+            "        .and_then(|peek| peek.channel.or(peek.e))",
             "}",
         ])
         return lines
@@ -2761,6 +2764,16 @@ def generate_rust_lib(spec: dict, spec_sha256: str, ws: bool = False,
     return "\n".join(lines)
 
 
+def _models_prefix(type_t: str) -> str:
+    """Prefix a generated model type with `models::`, inside Vec<>/Option<>."""
+    if type_t == "serde_json::Value":
+        return type_t
+    for wrapper in ("Vec<", "Option<"):
+        if type_t.startswith(wrapper) and type_t.endswith(">"):
+            return wrapper + _models_prefix(type_t[len(wrapper):-1]) + ">"
+    return f"models::{type_t}"
+
+
 def _rust_method(spec: dict, op: Operation, models: RustModels = None) -> list:
     if models is None:
         models = _operation_models(spec, [op])
@@ -2773,13 +2786,11 @@ def _rust_method(spec: dict, op: Operation, models: RustModels = None) -> list:
     body_t = None
     if op.has_body:
         inner_t = _op_body_type(models, op)
-        if inner_t != "serde_json::Value":
-            inner_t = f"models::{inner_t}"
+        inner_t = _models_prefix(inner_t)
         body_t = inner_t if op.body_required else f"Option<{inner_t}>"
         args.append(f"body: {body_t}")
     response_t = _op_response_type(models, op)
-    if response_t != "serde_json::Value":
-        response_t = f"models::{response_t}"
+    response_t = _models_prefix(response_t)
     name = rust_method_name(op.operation_id)
     summary = op.summary.replace("[", "\\[").replace("]", "\\]")
     doc = f"    /// {op.method.upper()} {op.path} (`{op.operation_id}`)"
@@ -3047,6 +3058,9 @@ class WsChannel:
     required_fields: list = field(default_factory=list)
     subscription_schema: dict = None  # raw schema node (may be $ref)
     event_payloads: list = field(default_factory=list)  # [(msg, schema)]
+    style: str = "method"  # method|channel (type+channel subscribe)
+    params: list = field(default_factory=list)  # [(name, rust_type)]
+    auth: bool = False  # channel-string style: auth token in subscribe
 
 
 def load_ws_spec(raw: bytes) -> dict:
@@ -3091,15 +3105,39 @@ def _subscribe_payload(spec: dict, channel: dict):
     return None, None, None
 
 
+def _channel_string_style(spec: dict) -> bool:
+    """True when subscribe is {"type":"subscribe","channel":"a/{id}"}
+    (e.g. Lighter) instead of HL method+subscription object."""
+    for raw in (spec.get("channels") or {}).values():
+        channel = _resolve(spec, raw)
+        if not isinstance(channel, dict):
+            continue
+        for raw_message in (channel.get("messages") or {}).values():
+            message = _resolve(spec, raw_message)
+            if not isinstance(message, dict):
+                continue
+            payload = _resolve(spec, message.get("payload") or {})
+            if not isinstance(payload, dict):
+                continue
+            props = payload.get("properties") or {}
+            type_enum = (props.get("type") or {}).get("enum") or []
+            if "subscribe" in type_enum and "channel" in props:
+                return True
+    return False
+
+
 def collect_ws_channels(spec: dict) -> list:
     channels: list[WsChannel] = []
     seen_helpers: dict[str, str] = {}
+    channel_style = _channel_string_style(spec)
     for name in sorted(spec["channels"]):
         channel = _resolve(spec, spec["channels"][name])
         if not isinstance(channel, dict):
             raise SpecError(f"ws channel {name!r} is not a mapping")
         address = channel.get("address", name)
-        if not isinstance(address, str) or not address:
+        if address is None:
+            address = ""  # AsyncAPI 3: null = no channel address (control)
+        if not isinstance(address, str):
             raise SpecError(f"ws channel {name!r} has no valid address")
         messages = channel.get("messages")
         if messages is not None and not isinstance(messages, dict):
@@ -3116,7 +3154,8 @@ def collect_ws_channels(spec: dict) -> list:
             node = message.get("payload")
             resolved = _resolve(spec, node or {})
             if isinstance(resolved, dict) and \
-                    "channel" in (resolved.get("properties") or {}):
+                    ("channel" in (resolved.get("properties") or {})
+                 or "e" in (resolved.get("properties") or {})):
                 event_payloads.append((str(message_name), node))
         if payload is not None:
             # Subscription discriminator: the subscription schema's
@@ -3134,15 +3173,37 @@ def collect_ws_channels(spec: dict) -> list:
                     f"collide as rust helper {helper!r}"
                 )
             seen_helpers[helper] = name
+        style = "method"
+        params = []
+        auth = False
+        if channel_style and address:
+            style = "channel"
+            subscription_type = address
+            auth = bool(channel.get("x-auth"))
+            for pname, praw in (channel.get("parameters") or {}).items():
+                param = _resolve(spec, praw)
+                schema = _resolve(spec, (param or {}).get("schema") or {})
+                ptype = (schema or {}).get("type")
+                rust_t = "i64" if ptype == "integer" else "&str"
+                params.append((str(pname), rust_t))
+            helper = "subscribe_" + rust_method_name(name)
+            if helper in seen_helpers:
+                raise SpecError(
+                    f"ws channels {seen_helpers[helper]!r} and {name!r} "
+                    f"collide as rust helper {helper!r}")
+            seen_helpers[helper] = name
         channels.append(WsChannel(
             name=str(name), address=address,
             subscription_type=subscription_type,
             required_fields=required_fields,
             subscription_schema=subscription_node,
-            event_payloads=event_payloads))
-    if not any(c.subscription_type for c in channels):
+            event_payloads=event_payloads, style=style, params=params,
+            auth=auth))
+    if not any(c.subscription_type for c in channels) and \
+            not any(c.event_payloads for c in channels):
         raise SpecError("ws spec has no subscribe channel "
-                        "(method enum subscribe + subscription payload)")
+                        "(method enum subscribe + subscription payload) "
+                        "and no event payloads (URL-stream mode)")
     return channels
 
 
@@ -3289,7 +3350,17 @@ impl WsClient {
         }
         let stream = match proxy_for(ws_url)? {
             Some(proxy) => connect_via_proxy(ws_url, &proxy).await?,
-            None => tokio_tungstenite::connect_async(ws_url)
+            None => {
+                // Some venues' CDN 403s bare handshakes; send a UA.
+                let request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
+                    .map_err(|error| WsError::Transport(error.to_string()))?;
+                let mut request = request;
+                request.headers_mut().insert(
+                    "user-agent",
+                    "guilder-generated-ws-client".parse().expect("static header"),
+                );
+                tokio_tungstenite::connect_async(request)
+            }
                 .await
                 .map(|(stream, _response)| stream)
                 .map_err(|error| WsError::Transport(error.to_string()))?,
@@ -3377,6 +3448,7 @@ impl WsClient {
     }
 }
 
+#[allow(dead_code)]
 fn subscription_message(
     method: &str,
     subscription_type: &str,
@@ -3534,12 +3606,18 @@ async fn connect_via_proxy(ws_url: &str, proxy: &ProxyAddr) -> Result<WsStream, 
             head.lines().next().unwrap_or_default()
         )));
     }
+    let mut request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(ws_url)
+        .map_err(|error| WsError::Transport(error.to_string()))?;
+    request.headers_mut().insert(
+        "user-agent",
+        "guilder-generated-ws-client".parse().expect("static header"),
+    );
     let (stream, _response) = if scheme == "wss" {
-        tokio_tungstenite::client_async_tls(ws_url, tcp)
+        tokio_tungstenite::client_async_tls(request, tcp)
             .await
             .map_err(|error| WsError::Transport(error.to_string()))?
     } else {
-        tokio_tungstenite::client_async(ws_url, tokio_tungstenite::MaybeTlsStream::Plain(tcp))
+        tokio_tungstenite::client_async(request, tokio_tungstenite::MaybeTlsStream::Plain(tcp))
             .await
             .map_err(|error| WsError::Transport(error.to_string()))?
     };
@@ -3568,8 +3646,8 @@ def _ws_models(spec: dict):
                 f"{rust_type_name(channel.name)}Subscription")
         for message_name, node in channel.event_payloads:
             resolved = _resolve(spec, node or {})
-            channel_prop = (resolved.get("properties") or {}).get(
-                "channel") or {}
+            props = resolved.get("properties") or {}
+            channel_prop = props.get("channel") or props.get("e") or {}
             channel_prop = _resolve(spec, channel_prop)
             enum = channel_prop.get("enum") or []
             wire = str(enum[0]) if len(enum) == 1 else str(
@@ -3666,6 +3744,48 @@ def generate_rust_ws(spec: dict, ws_spec_sha256: str,
             "    }",
         ])
     for channel in subscribe_channels:
+        if channel.style == "channel":
+            for method in ("subscribe", "unsubscribe"):
+                if not first:
+                    lines.append("")
+                first = False
+                helper = f"{method}_{rust_method_name(channel.name)}"
+                args = "".join(
+                    f", {rust_method_name(pn)}: {pt}"
+                    for pn, pt in channel.params)
+                if channel.auth:
+                    args += ", auth: Option<&str>"
+                rendered = channel.address
+                for pn, _pt in channel.params:
+                    rendered = rendered.replace(
+                        "{" + pn + "}",
+                        "{" + rust_method_name(pn) + "}")
+                lines.append(
+                    f"    /// {method.capitalize()} channel "
+                    f"`{channel.address}` (type+channel style).")
+                lines.append(
+                    f"    pub async fn {helper}(&mut self{args}) "
+                    "-> Result<(), WsError> {")
+                lines.append(
+                    f"        let channel = format!({_toml_string(rendered)});")
+                if channel.auth:
+                    lines.append(
+                        "        let mut message = serde_json::json!({"
+                        f"\"type\": {_toml_string(method)}, "
+                        "\"channel\": channel});")
+                    lines.append("        if let Some(auth) = auth {")
+                    lines.append(
+                        "            message[\"auth\"] = "
+                        "serde_json::Value::String(auth.to_string());")
+                    lines.append("        }")
+                else:
+                    lines.append(
+                        "        let message = serde_json::json!({"
+                        f"\"type\": {_toml_string(method)}, "
+                        "\"channel\": channel});")
+                lines.append("        self.send_json(message).await")
+                lines.append("    }")
+            continue
         sub_t = "serde_json::Value"
         if channel.subscription_schema is not None:
             sub_t = models.type_expr(

@@ -1,0 +1,20 @@
+[venue]
+name = "Lighter"
+slug = "lighter"
+client_version = "0.1.0"
+environments = ["testnet"]
+direct_abstraction = true
+trait_on_generated = true
+publish_approved = false
+[spec]
+path = "exchange-collection/asset/lighter_rest_openapi.yaml"
+sha256 = "db81978662013fc22547e0d544b5225964c319ec7c3b2fa57eb75e89c4e8aa98"
+[spec_ws]
+path = "exchange-collection/asset/lighter_ws_asyncapi.yaml"
+sha256 = "91a104022867e5bcc7a2e98bfd8ae5fcf7314bfd31f989ec6d5af379a76570b2"
+[converter]
+name = "guilder-converter"
+version = "0.6.0"
+[generated]
+crate = "exchange-collection-lighter"
+version = "0.1.0"

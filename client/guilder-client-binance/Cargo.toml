@@ -1,6 +1,6 @@
 [package]
 name = "guilder-client-binance"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Binance client for the guilder multi-exchange crypto trading library"
 authors = ["Sho Kaneko <kanekoshoyu@gmail.com>"]
@@ -15,3 +15,11 @@ reqwest.workspace = true
 futures-core.workspace = true
 futures-util = "0.3"
 rust_decimal = "1"
+
+# Generated under-layer; path dep until Mister Sho approves publish.
+exchange-collection-binance = { path = "../../converter/examples/binance/rust" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

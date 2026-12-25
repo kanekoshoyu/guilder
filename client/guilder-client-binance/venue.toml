@@ -1,0 +1,16 @@
+venue = "binance-usdm"
+direct_abstraction = true
+trait_on_generated = true
+publish_approved = false
+[spec]
+rest = "binance_usdm_rest_openapi.yaml"
+rest_sha256 = "03df7c15e8695f1d7a2474b020d497849ed777fa15a526042b42933394071ad9"
+ws = "binance_usdm_ws_asyncapi.yaml"
+ws_sha256 = "50bae2ea1c9c099e0890925dc73d374e9ec99cf11fe7225b8617452cadd8ba0e"
+[generated]
+crate = "exchange-collection-binance"
+version = "0.1.0"
+converter_version = "0.5.0"
+[abstraction]
+crate = "guilder-abstraction"
+version = "0.2.0"
